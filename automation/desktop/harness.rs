@@ -892,7 +892,7 @@ pub mod addon {
         let model = root.join("addons/parakeet-voice").join(PARAKEET_DIR);
         let cmd = root.join("stt-cmd");
         let script = format!(
-            "#!/bin/sh\nexec \"{}\" - \"{}\" \"$1\" <<'PY'\nimport array, sys, wave, sherpa_onnx\nd, wav = sys.argv[1], sys.argv[2]\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\nwith wave.open(wav, \"rb\") as w:\n    sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\npcm = array.array(\"h\", raw)\ns = r.create_stream()\ns.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])\nr.decode_stream(s)\nprint(s.result.text.strip())\nPY\n",
+            "#!/bin/sh\nexec \"{}\" -u - \"{}\" \"$1\" <<'PY'\nimport array, json, sys, wave, sherpa_onnx\nd, arg = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else \"\")\nr = sherpa_onnx.OfflineRecognizer.from_transducer(encoder=f\"{{d}}/encoder.int8.onnx\", decoder=f\"{{d}}/decoder.int8.onnx\", joiner=f\"{{d}}/joiner.int8.onnx\", tokens=f\"{{d}}/tokens.txt\", num_threads=4, provider=\"cpu\", decoding_method=\"greedy_search\", model_type=\"nemo_transducer\")\ndef decode(wav):\n    with wave.open(wav, \"rb\") as w:\n        sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())\n    pcm = array.array(\"h\", raw)\n    s = r.create_stream()\n    s.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])\n    r.decode_stream(s)\n    return s.result.text.strip()\nif arg == \"--serve\":\n    print(\"READY\", flush=True)\n    for line in sys.stdin:\n        wav = line.strip()\n        if not wav:\n            continue\n        try:\n            print(json.dumps({{\"text\": decode(wav)}}), flush=True)\n        except Exception as e:\n            print(json.dumps({{\"error\": str(e)}}), flush=True)\nelse:\n    print(decode(arg))\nPY\n",
             py.display(), model.display()
         );
         std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
@@ -951,7 +951,7 @@ pub mod addon {
             std::fs::remove_dir_all(&dir).ok();
             let cmd = write_parakeet_runner(&dir, Path::new("/tmp/venv/bin/python3")).unwrap();
             let body = std::fs::read_to_string(&cmd).unwrap();
-            assert!(body.contains("sherpa_onnx.OfflineRecognizer.from_transducer") && body.contains("nemo_transducer") && body.contains("encoder.int8.onnx"));
+            assert!(body.contains("sherpa_onnx.OfflineRecognizer.from_transducer") && body.contains("nemo_transducer") && body.contains("encoder.int8.onnx") && body.contains("--serve") && body.contains("READY"));
             assert!(install("unknown").is_err());
             std::fs::remove_dir_all(&dir).ok();
         }

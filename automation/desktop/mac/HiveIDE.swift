@@ -201,7 +201,7 @@ final class IdeStore: ObservableObject {
     ]
     @Published var authCodes: [String: String] = [:]
     @Published var input = ""
-    private var voiceSettings = VoiceSettings()
+    var voiceSettings = VoiceSettings()
     @Published var selectedProject = ""
     @Published var selectedChat: Int? = nil
     @Published var runTarget = "all"
@@ -4138,6 +4138,155 @@ extension IdeStore {
     }
 }
 
+/// Persistent in-memory NVIDIA Parakeet worker so the ~640 MB ONNX model loads once at Hive startup
+/// and stays resident in RAM (~100-200ms per dictation instead of 3-4s cold reload every time).
+private final class WarmParakeetWorker: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "hive.voice.warm", qos: .userInitiated)
+    private let sttCmd = NSHomeDirectory() + "/.config/hive/stt-cmd"
+    private let parakeetPy = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/.venv/bin/python3"
+    private let parakeetDir = NSHomeDirectory() + "/.config/hive/addons/parakeet-voice/sherpa-onnx-nemo-parakeet-tdt-0.6b-v3-int8"
+    private var proc: Process?
+    private var stdinHandle: FileHandle?
+    private var stdoutHandle: FileHandle?
+    private var buffer = Data()
+    private var ready = false
+
+    private static let serveScript = """
+    import array, json, sys, wave, sherpa_onnx
+    d = sys.argv[1]
+    r = sherpa_onnx.OfflineRecognizer.from_transducer(
+        encoder=f"{d}/encoder.int8.onnx", decoder=f"{d}/decoder.int8.onnx",
+        joiner=f"{d}/joiner.int8.onnx", tokens=f"{d}/tokens.txt",
+        num_threads=4, provider="cpu", decoding_method="greedy_search", model_type="nemo_transducer"
+    )
+    print("READY", flush=True)
+    for line in sys.stdin:
+        wav = line.strip()
+        if not wav:
+            continue
+        try:
+            with wave.open(wav, "rb") as w:
+                sr, ch, raw = w.getframerate(), w.getnchannels(), w.readframes(w.getnframes())
+            pcm = array.array("h", raw)
+            s = r.create_stream()
+            s.accept_waveform(sr, [pcm[i] / 32768.0 for i in range(0, len(pcm), ch)])
+            r.decode_stream(s)
+            print(json.dumps({"text": s.result.text.strip()}), flush=True)
+        except Exception as e:
+            print(json.dumps({"error": str(e)}), flush=True)
+    """
+
+    func warmup() {
+        queue.async { [weak self] in
+            self?.ensureReadyLocked()
+        }
+    }
+
+    func shutdown() {
+        queue.async { [weak self] in
+            self?.resetLocked()
+        }
+    }
+
+    func transcribe(_ wavPath: String) async -> String? {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self else { cont.resume(returning: nil); return }
+                guard self.ensureReadyLocked(), let input = self.stdinHandle else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                guard let payload = (wavPath + "\n").data(using: .utf8) else {
+                    cont.resume(returning: nil)
+                    return
+                }
+                do {
+                    try input.write(contentsOf: payload)
+                } catch {
+                    self.resetLocked()
+                    cont.resume(returning: nil)
+                    return
+                }
+                guard let line = self.readLineLocked(),
+                      let data = line.data(using: .utf8),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let text = obj["text"] as? String else {
+                    self.resetLocked()
+                    cont.resume(returning: nil)
+                    return
+                }
+                cont.resume(returning: text)
+            }
+        }
+    }
+
+    private func resetLocked() {
+        try? stdinHandle?.close()
+        try? stdoutHandle?.close()
+        if let p = proc, p.isRunning { p.terminate() }
+        proc = nil
+        stdinHandle = nil
+        stdoutHandle = nil
+        buffer.removeAll()
+        ready = false
+    }
+
+    private func readLineLocked() -> String? {
+        guard let out = stdoutHandle else { return nil }
+        while true {
+            if let nl = buffer.firstIndex(of: 0x0a) {
+                let lineData = buffer.subdata(in: buffer.startIndex..<nl)
+                buffer.removeSubrange(buffer.startIndex...nl)
+                return String(data: lineData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let chunk = out.availableData
+            if chunk.isEmpty { return nil }
+            buffer.append(chunk)
+        }
+    }
+
+    @discardableResult
+    private func ensureReadyLocked() -> Bool {
+        if ready, let p = proc, p.isRunning { return true }
+        resetLocked()
+        let fm = FileManager.default
+        let p = Process()
+        if fm.isExecutableFile(atPath: parakeetPy), fm.fileExists(atPath: parakeetDir + "/encoder.int8.onnx") {
+            p.executableURL = URL(fileURLWithPath: parakeetPy)
+            p.arguments = ["-u", "-c", Self.serveScript, parakeetDir]
+        } else if fm.isExecutableFile(atPath: sttCmd),
+                  let body = try? String(contentsOfFile: sttCmd, encoding: .utf8),
+                  body.contains("--serve") {
+            p.executableURL = URL(fileURLWithPath: sttCmd)
+            p.arguments = ["--serve"]
+        } else {
+            return false
+        }
+        let inPipe = Pipe(), outPipe = Pipe(), errPipe = Pipe()
+        p.standardInput = inPipe
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        p.currentDirectoryURL = URL(fileURLWithPath: NSHomeDirectory())
+        do {
+            try p.run()
+        } catch {
+            return false
+        }
+        proc = p
+        stdinHandle = inPipe.fileHandleForWriting
+        stdoutHandle = outPipe.fileHandleForReading
+        buffer.removeAll()
+        while let line = readLineLocked() {
+            if line == "READY" {
+                ready = true
+                return true
+            }
+        }
+        resetLocked()
+        return false
+    }
+}
+
 @MainActor
 final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
@@ -4148,8 +4297,11 @@ final class VoiceEngine: ObservableObject {
     }
 
     @Published private(set) var target: Target?
-    @Published private(set) var phase: Phase = .starting
+    @Published private(set) var phase: Phase = .starting {
+        didSet { if target == .superwhisper { pill?.updateLayout(for: phase) } }
+    }
     private let stt = NSHomeDirectory() + "/.config/hive/stt-cmd"
+    private let warm = WarmParakeetWorker()
     private var settings = VoiceSettings()
     private var route: VoiceSettings.Route = .local
     private var recorder: AVAudioRecorder?
@@ -4157,17 +4309,26 @@ final class VoiceEngine: ObservableObject {
     private var process: Process?
     private var pill: VoicePillPanel?
     private var installing = false
+    private var globalEscMonitor: Any?
+    private var localEscMonitor: Any?
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
 
     private init() {}
+
+    func warmup() {
+        if localReady { warm.warmup() }
+    }
+
+    func shutdown() {
+        cancel()
+        warm.shutdown()
+    }
 
     func toggle(_ destination: Target) {
         if target == destination {
             switch phase {
             case .listening:
-                recorder?.stop()
-                phase = .transcribing
-                work = Task { await transcribe(destination) }
+                stopListeningAndTranscribe(destination)
                 return
             case .starting, .transcribing, .installing: return
             default: break
@@ -4177,12 +4338,57 @@ final class VoiceEngine: ObservableObject {
         target = destination
         if destination == .superwhisper {
             if pill == nil { pill = VoicePillPanel() }
-            pill?.show()
+            pill?.show(for: .starting)
+            installEscMonitor()
         }
         work = Task { await start() }
     }
 
+    private func stopListeningAndTranscribe(_ destination: Target) {
+        guard case .listening = phase else { return }
+        recorder?.stop()
+        phase = .transcribing
+        work = Task { await transcribe(destination) }
+    }
+
+    private func installEscMonitor() {
+        removeEscMonitor()
+        globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53 else { return }
+            Task { @MainActor in VoiceEngine.shared.handleEscape() }
+        }
+        localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.keyCode == 53 else { return event }
+            if VoiceEngine.shared.handleEscape() { return nil }
+            return event
+        }
+    }
+
+    private func removeEscMonitor() {
+        if let m = globalEscMonitor { NSEvent.removeMonitor(m); globalEscMonitor = nil }
+        if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
+    }
+
+    @discardableResult
+    func handleEscape() -> Bool {
+        guard target == .superwhisper else { return false }
+        switch phase {
+        case .listening:
+            stopListeningAndTranscribe(.superwhisper)
+            return true
+        case .done, .manual, .notice, .micDenied:
+            cancel()
+            return true
+        case .starting, .installing:
+            cancel()
+            return true
+        case .transcribing:
+            return true
+        }
+    }
+
     func cancel() {
+        removeEscMonitor()
         work?.cancel()
         work = nil
         if let process, process.isRunning { process.terminate() }
@@ -4191,7 +4397,7 @@ final class VoiceEngine: ObservableObject {
         discardAudio()
         target = nil
         phase = .starting
-        pill?.orderOut(nil)
+        pill?.hide()
     }
 
     private func discardAudio() {
@@ -4202,8 +4408,16 @@ final class VoiceEngine: ObservableObject {
     private func start() async {
         guard !Task.isCancelled else { return }
         let store = IdeStore.shared
-        let status = await store.loadVoiceSettings()
-        guard !Task.isCancelled else { return }
+        // Fast path: start recording immediately using cached settings when local Parakeet is installed
+        // instead of stalling up to 3 seconds waiting on a network /api/voice/status probe.
+        var status = store.voiceSettings
+        if localReady, status.runOn != "vm" {
+            Task { _ = await store.loadVoiceSettings() }
+            warm.warmup()
+        } else {
+            status = await store.loadVoiceSettings()
+            guard !Task.isCancelled else { return }
+        }
         settings = status
         guard let selected = status.route(local: localReady, server: store.node != nil) else {
             phase = installing ? .installing : .notice(status.runOn == "vm" ? "Server voice not set up" : "Voice model needed")
@@ -4223,7 +4437,7 @@ final class VoiceEngine: ObservableObject {
         let wav = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
         let format = [AVFormatIDKey: Int(kAudioFormatLinearPCM), AVSampleRateKey: 16000,
                       AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16]
-        guard let mic = try? AVAudioRecorder(url: wav, settings: format), mic.record() else {
+        guard let mic = try? AVAudioRecorder(url: wav, settings: format), mic.prepareToRecord(), mic.record() else {
             try? FileManager.default.removeItem(at: wav)
             phase = .notice("Couldn’t start mic")
             return
@@ -4237,12 +4451,17 @@ final class VoiceEngine: ObservableObject {
         let output: String?
         switch route {
         case .local:
-            let command = Process()
-            process = command
-            let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
-                IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
-            }.value
-            output = ok ? text : nil
+            if let fast = await warm.transcribe(wav.path) {
+                output = fast
+            } else {
+                let command = Process()
+                process = command
+                let (ok, text) = await Task.detached { [stt, path = IdeStore.shared.loginPath] in
+                    IdeStore.runSync(stt, [wav.path], cwd: NSHomeDirectory(), pathEnv: path, mergeStderr: false, process: command)
+                }.value
+                output = ok ? text : nil
+                warm.warmup()
+            }
         case .vm:
             output = await IdeStore.shared.transcribeVoice(wav)
         }
@@ -4291,8 +4510,9 @@ final class VoiceEngine: ObservableObject {
                 return IdeStore.runSync("/usr/bin/env", [hive, "addon", "install", "parakeet-voice"], cwd: NSHomeDirectory(), pathEnv: path).0
             }.value
             installing = false
+            if ok && localReady { warm.warmup() }
             guard phase == .installing, target != nil else { return }
-            phase = .notice(ok && localReady ? (settings.runOn == "vm" ? "Ready · select Local" : "Parakeet ready") : "Install failed")
+            phase = .notice(ok && localReady ? (settings.runOn == "vm" ? "Ready · select Local" : "Parakeet ready & warming in RAM") : "Install failed")
         }
     }
 
@@ -4305,16 +4525,17 @@ final class VoiceEngine: ObservableObject {
             up.flags = .maskCommand
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
-            finish("Pasted", words)
-        } else if settings.copyClipboard {
-            copyManually(words)
+            let label = settings.copyClipboard ? "Pasted & copied to clipboard" : "Pasted into active app"
+            finish(label, words)
         } else {
-            phase = .manual(words)
+            copyManually(words)
         }
     }
 
     func copyManually(_ words: String) {
-        if copy(words, temporary: false) { finish("Copied · ⌘V", words) }
+        if copy(words, temporary: false) {
+            finish("Copied to clipboard — press ⌘V to paste", words)
+        }
     }
 
     private func copy(_ words: String, temporary: Bool) -> Bool {
@@ -4342,11 +4563,8 @@ final class VoiceEngine: ObservableObject {
     }
 
     private func finish(_ label: String, _ words: String) {
-        phase = .done(label, String(words.prefix(60)))
-        work = Task {
-            try? await Task.sleep(for: .seconds(2.2))
-            if !Task.isCancelled { cancel() }
-        }
+        // Keep the full transcript open in the floating window until the user presses Esc or closes it.
+        phase = .done(label, words)
     }
 }
 
@@ -4375,92 +4593,215 @@ private struct VoiceMic: View {
 private struct VoiceStatus: View {
     let target: VoiceEngine.Target
     @ObservedObject private var voice = VoiceEngine.shared
+    @State private var justCopied = false
     private var pill: Bool { target == .superwhisper }
 
     var body: some View {
         if voice.target == target {
-            HStack(spacing: 8) {
-                switch voice.phase {
-                case .starting:
-                    Spinner()
-                    Text("Starting…")
-                case .listening(let start):
-                    Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
-                        .symbolEffect(.pulse, options: .repeating)
-                    TimelineView(.periodic(from: start, by: 1)) { tick in
-                        let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
-                        Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+            if pill, let expanded = expandedTranscript {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: expanded.copied ? "checkmark.circle.fill" : "doc.on.clipboard")
+                            .foregroundStyle(expanded.copied ? Ink.good : Ink.honey)
+                            .font(.system(size: 13))
+                        Text(expanded.label)
+                            .font(inter(12.5, .medium))
+                            .foregroundStyle(Ink.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 8)
+                        Button {
+                            voice.copyManually(expanded.words)
+                            justCopied = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { justCopied = false }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: justCopied ? "checkmark" : "doc.on.doc").font(.system(size: 11))
+                                Text(justCopied ? "Copied" : "Copy")
+                            }
+                            .font(inter(12, .medium))
+                            .foregroundStyle(justCopied ? Ink.good : Ink.honey)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Ink.hover, in: Capsule())
+                        }
+                        Text("Esc")
+                            .font(inter(11, .medium))
+                            .foregroundStyle(Ink.faint)
+                            .padding(.horizontal, 6).padding(.vertical, 3)
+                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
+                        Button { voice.cancel() } label: {
+                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
+                                .frame(width: 22, height: 22).contentShape(Rectangle())
+                        }.help("Close (Esc)")
                     }
-                    Text(pill ? "Listening · fn+Shift" : "Listening")
-                    if pill {
-                        Button("Stop") { voice.toggle(target) }.foregroundStyle(Ink.honey)
+                    .padding(.horizontal, 16).padding(.vertical, 11)
+                    .background(Ink.side)
+                    Divider().overlay(Ink.line)
+                    ScrollView {
+                        Text(expanded.words)
+                            .font(inter(15, .regular))
+                            .foregroundStyle(Ink.text)
+                            .lineSpacing(5)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(18)
                     }
-                case .transcribing:
-                    Spinner()
-                    Text("Transcribing…")
-                case .installing:
-                    Spinner()
-                    Text("Downloading voice model (~640 MB)…")
-                case .micDenied:
-                    Text(pill ? "Allow mic" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
-                    Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
-                        .foregroundStyle(Ink.honey).fixedSize()
-                case .notice(let note):
-                    Text(note).foregroundStyle(Ink.muted)
-                    if !voice.localReady {
-                        Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
-                            .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
+                    Divider().overlay(Ink.line)
+                    HStack(spacing: 8) {
+                        Image(systemName: "hand.draw").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
+                        Text("Drag anywhere on header to move · Press Esc to close · fn+Shift to dictate again")
+                            .font(inter(11.5, .regular))
+                            .foregroundStyle(Ink.faint)
+                            .lineLimit(1)
+                        Spacer()
                     }
-                    Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
-                        .foregroundStyle(Ink.honey).fixedSize()
-                case .done(let label, let snippet):
-                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
-                    Text(label).fixedSize()
-                    Text(snippet).foregroundStyle(Ink.muted)
-                case .manual(let words):
-                    Text(words)
-                    Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
+                    .padding(.horizontal, 16).padding(.vertical, 8)
                 }
-                Button { voice.cancel() } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
-                        .frame(width: 20, height: 22).contentShape(Rectangle())
-                }.help(voice.phase == .installing ? "Hide" : "Cancel")
+                .buttonStyle(HandPlain())
+            } else {
+                HStack(spacing: 9) {
+                    if pill {
+                        Image(systemName: "line.3.horizontal").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
+                    }
+                    switch voice.phase {
+                    case .starting:
+                        Spinner()
+                        Text("Starting mic…")
+                    case .listening(let start):
+                        Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
+                            .symbolEffect(.pulse, options: .repeating)
+                        TimelineView(.periodic(from: start, by: 1)) { tick in
+                            let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
+                            Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+                        }
+                        Text(pill ? "Listening · Esc to transcribe" : "Listening")
+                        if pill {
+                            Spacer(minLength: 4)
+                            Button("Transcribe") { voice.toggle(target) }
+                                .foregroundStyle(Ink.honey)
+                                .padding(.horizontal, 8).padding(.vertical, 3)
+                                .background(Ink.hover, in: Capsule())
+                        }
+                    case .transcribing:
+                        Spinner()
+                        Text("Transcribing…")
+                    case .installing:
+                        Spinner()
+                        Text("Downloading voice model (~640 MB)…")
+                    case .micDenied:
+                        Text(pill ? "Allow mic in Settings" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
+                        Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
+                            .foregroundStyle(Ink.honey).fixedSize()
+                    case .notice(let note):
+                        Text(note).foregroundStyle(Ink.muted)
+                        if !voice.localReady {
+                            Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
+                                .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
+                        }
+                        Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
+                            .foregroundStyle(Ink.honey).fixedSize()
+                    case .done(let label, let snippet):
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
+                        Text(label).fixedSize()
+                        Text(snippet).foregroundStyle(Ink.muted)
+                    case .manual(let words):
+                        Text(words)
+                        Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
+                    }
+                    Button { voice.cancel() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.help(voice.phase == .installing ? "Hide" : "Cancel")
+                }
+                .buttonStyle(HandPlain()).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+                .padding(.horizontal, pill ? 14 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
+                .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
+                .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
             }
-            .buttonStyle(HandPlain()).font(inter(12, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-            .padding(.horizontal, pill ? 10 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
-            .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
-            .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
+        }
+    }
+
+    private var expandedTranscript: (label: String, words: String, copied: Bool)? {
+        switch voice.phase {
+        case .done(let label, let words): return (label, words, true)
+        case .manual(let words): return ("Transcript ready — click Copy or press ⌘C", words, false)
+        default: return nil
         }
     }
 }
 
 private final class VoicePillPanel: QuickBarPanel {
     override var canBecomeKey: Bool { false }
+    private var draggedCenter: NSPoint?
+    private var programmaticMove = false
 
     init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 274, height: 44),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 410, height: 54),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         isFloatingPanel = true
         becomesKeyOnlyIfNeeded = true
         hidesOnDeactivate = false
+        isMovable = true
+        isMovableByWindowBackground = true
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
         contentView = NSHostingView(rootView: VoiceStatus(target: .superwhisper)
-            .frame(width: 274, height: 44)
-            .background(Ink.card, in: Capsule())
-            .overlay(Capsule().strokeBorder(Ink.strong))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Ink.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Ink.strong))
             .preferredColorScheme(.dark))
+        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: self, queue: .main) { [weak self] _ in
+            guard let self, !self.programmaticMove else { return }
+            self.draggedCenter = NSPoint(x: self.frame.midX, y: self.frame.midY)
+        }
     }
 
-    func show() {
-        let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
-        if let bounds = screen?.visibleFrame {
-            setFrameOrigin(NSPoint(x: bounds.midX - frame.width / 2, y: bounds.minY + 24))
+    private func targetSize(for phase: VoiceEngine.Phase, bounds: NSRect) -> NSSize {
+        switch phase {
+        case .done(_, let words), .manual(let words):
+            let width = min(600, max(480, bounds.width - 64))
+            let charsPerLine = max(44, Int((width - 44) / 8.2))
+            let lines = words.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { acc, seg in
+                acc + max(1, Int(ceil(Double(max(1, seg.count)) / Double(charsPerLine))))
+            }
+            let textHeight = CGFloat(lines) * 24 + 44
+            let chromeHeight: CGFloat = 86
+            let maxHeight = max(240, bounds.height - 96)
+            return NSSize(width: width, height: min(maxHeight, max(190, textHeight + chromeHeight)))
+        default:
+            return NSSize(width: min(420, bounds.width - 32), height: 54)
         }
+    }
+
+    func show(for phase: VoiceEngine.Phase) {
+        draggedCenter = nil
+        updateLayout(for: phase)
         orderFrontRegardless()
+    }
+
+    func updateLayout(for phase: VoiceEngine.Phase) {
+        let screen = NSScreen.screens.first { $0.frame.contains(draggedCenter ?? NSEvent.mouseLocation) } ?? NSScreen.main
+        guard let bounds = screen?.visibleFrame else { return }
+        let size = targetSize(for: phase, bounds: bounds)
+        let center = draggedCenter ?? NSPoint(x: bounds.midX, y: bounds.midY)
+        let minX = bounds.minX + 16
+        let maxX = max(minX, bounds.maxX - size.width - 16)
+        let minY = bounds.minY + 24
+        let maxY = max(minY, bounds.maxY - size.height - 24)
+        let origin = NSPoint(
+            x: min(maxX, max(minX, center.x - size.width / 2)),
+            y: min(maxY, max(minY, center.y - size.height / 2))
+        )
+        programmaticMove = true
+        setFrame(NSRect(origin: origin, size: size), display: true, animate: isVisible)
+        programmaticMove = false
+    }
+
+    func hide() {
+        draggedCenter = nil
+        orderOut(nil)
     }
 }
 
@@ -5190,7 +5531,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] _ in
             self?.allowFullQuit = true
         }
-        Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start() }
+        Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup() }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -5202,7 +5543,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if !flag { showDesktopWindow() }
         return true
     }
-    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.cancel() }
+    func applicationWillTerminate(_ notification: Notification) { VoiceEngine.shared.shutdown() }
 }
 
 @main
