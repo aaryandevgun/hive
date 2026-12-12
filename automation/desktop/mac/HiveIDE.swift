@@ -3293,9 +3293,16 @@ struct KnowledgePage: View {
                                         if !o.scope.isEmpty { Tag(text: IdeStore.scopeName(o.scope)) }
                                         Tag(text: o.status)
                                     }
-                                    if !o.summary.isEmpty { Text(o.summary).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(2) }
+                                    let body = o.kind == "transcript" ? o.text : o.summary
+                                    if !body.isEmpty { Text(body).font(inter(12.5)).foregroundStyle(Ink.muted).lineLimit(o.kind == "transcript" ? 4 : 2).textSelection(.enabled) }
                                 }
                                 Spacer()
+                                if o.kind == "transcript" {
+                                    Button("Copy") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(o.text, forType: .string)
+                                    }.buttonStyle(Pill())
+                                }
                                 if o.hasView { Button("Open view") { s.openObjectView(o.id) }.buttonStyle(Pill()) }
                                 DeleteButton(armed: confirmObj == o.id) { if confirmObj == o.id { s.deleteObject(o.id); confirmObj = nil } else { confirmObj = o.id } }
                             }.padding(.horizontal, 14).padding(.vertical, 11)
@@ -4290,10 +4297,16 @@ private final class WarmParakeetWorker: @unchecked Sendable {
 @MainActor
 final class VoiceEngine: ObservableObject {
     static let shared = VoiceEngine()
-    enum Target { case quickBar, composer, idea, superwhisper }
+    enum Target: String { case quickBar, composer, idea, superwhisper }
     enum Phase: Equatable {
         case starting, listening(Date), transcribing, installing, micDenied
-        case notice(String), done(String, String), manual(String)
+        case notice(String), done(String), manual(String)
+        var hidesClose: Bool {
+            switch self {
+            case .done, .starting, .transcribing: return true
+            default: return false
+            }
+        }
     }
 
     @Published private(set) var target: Target?
@@ -4497,6 +4510,7 @@ final class VoiceEngine: ObservableObject {
             return
         }
         guard !words.isEmpty else { phase = .notice("No speech detected"); return }
+        saveTranscript(words, target: destination)
         switch destination {
         case .composer: Self.append(words, to: &IdeStore.shared.input)
         case .idea: Self.append(words, to: &IdeStore.shared.idea)
@@ -4504,6 +4518,40 @@ final class VoiceEngine: ObservableObject {
         case .superwhisper: deliver(words); return
         }
         target = nil
+    }
+
+    private func saveTranscript(_ words: String, target: Target) {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let targetName = target.rawValue
+        // Persist locally first (works 100% offline) so transcripts are never lost when clipboard is overwritten.
+        Task.detached(priority: .utility) {
+            let dir = URL(fileURLWithPath: NSHomeDirectory() + "/.config/hive")
+            let file = dir.appendingPathComponent("transcripts.jsonl")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let row: [String: Any] = ["at": nowMs, "target": targetName, "text": words]
+            guard let json = try? JSONSerialization.data(withJSONObject: row), var line = String(data: json, encoding: .utf8) else { return }
+            line.append("\n")
+            let data = Data(line.utf8)
+            if FileManager.default.fileExists(atPath: file.path), let handle = try? FileHandle(forWritingTo: file) {
+                defer { try? handle.close() }
+                _ = try? handle.seekToEnd()
+                try? handle.write(contentsOf: data)
+            } else {
+                FileManager.default.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600])
+            }
+        }
+        // Also mirror to Hive Data (objects kind="transcript") when connected so transcripts are searchable across devices.
+        let firstLine = words.split(whereSeparator: \.isNewline).first.map(String.init) ?? words
+        let title = String(firstLine.prefix(80))
+        Task {
+            let saved = await IdeStore.shared.api("POST", "/api/objects", body: [
+                "kind": "transcript",
+                "status": "saved",
+                "title": title,
+                "data": ["text": words, "target": targetName, "at": nowMs],
+            ])
+            if saved != nil { IdeStore.shared.refreshState() }
+        }
     }
 
     static func append(_ words: String, to text: inout String) {
@@ -4544,7 +4592,7 @@ final class VoiceEngine: ObservableObject {
         if settings.autoPaste, AXIsProcessTrusted() {
             guard copy(words, temporary: !settings.copyClipboard) else { return }
             let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
-            finish(label, words)
+            finish(label)
             // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
             Task {
                 try? await Task.sleep(for: .milliseconds(45))
@@ -4564,7 +4612,7 @@ final class VoiceEngine: ObservableObject {
 
     func copyManually(_ words: String) {
         if copy(words, temporary: false) {
-            finish("Copied to clipboard", words)
+            finish("Copied to clipboard")
         }
     }
 
@@ -4592,9 +4640,9 @@ final class VoiceEngine: ObservableObject {
         return ok
     }
 
-    private func finish(_ label: String, _ words: String) {
+    private func finish(_ label: String) {
         removeEscMonitor()
-        phase = .done(label, words)
+        phase = .done(label)
         work = Task {
             try? await Task.sleep(for: .seconds(2.0))
             if !Task.isCancelled { cancel() }
@@ -4632,9 +4680,6 @@ private struct VoiceStatus: View {
     var body: some View {
         if voice.target == target {
             HStack(spacing: 9) {
-                if pill {
-                    Image(systemName: "line.3.horizontal").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
-                }
                 switch voice.phase {
                 case .starting:
                     Spinner()
@@ -4646,14 +4691,7 @@ private struct VoiceStatus: View {
                         let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
                         Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
                     }
-                    Text(pill ? "Listening · Esc to transcribe" : "Listening")
-                    if pill {
-                        Spacer(minLength: 4)
-                        Button("Transcribe") { voice.toggle(target) }
-                            .foregroundStyle(Ink.honey)
-                            .padding(.horizontal, 8).padding(.vertical, 3)
-                            .background(Ink.hover, in: Capsule())
-                    }
+                    Text(pill ? "Listening · Esc to finish" : "Listening")
                 case .transcribing:
                     Spinner()
                     Text("Transcribing…")
@@ -4672,33 +4710,41 @@ private struct VoiceStatus: View {
                     }
                     Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
                         .foregroundStyle(Ink.honey).fixedSize()
-                case .done(let label, _):
+                case .done(let label):
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
                     Text(label).fixedSize()
                 case .manual(let words):
-                    Text(words)
+                    Text("Saved · Couldn’t copy").foregroundStyle(Ink.muted)
                     Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
                 }
-                Button { voice.cancel() } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
-                        .frame(width: 22, height: 22).contentShape(Rectangle())
-                }.help(voice.phase == .installing ? "Hide" : "Cancel")
+                if !pill || !voice.phase.hidesClose {
+                    Button { voice.cancel() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.help(voice.phase == .installing ? "Hide" : "Cancel")
+                }
             }
             .buttonStyle(HandPlain()).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-            .padding(.horizontal, pill ? 14 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
+            .padding(.horizontal, pill ? 16 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
             .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
             .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
         }
     }
 }
 
+private final class DraggableHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
 private final class VoicePillPanel: QuickBarPanel {
     override var canBecomeKey: Bool { false }
     private var draggedCenter: NSPoint?
-    private var programmaticMove = false
+    private var dragDownScreen: NSPoint?
+    private var dragStartOrigin: NSPoint?
+    private var didDrag = false
 
     init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 410, height: 52),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 260, height: 44),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -4706,27 +4752,74 @@ private final class VoicePillPanel: QuickBarPanel {
         becomesKeyOnlyIfNeeded = true
         hidesOnDeactivate = false
         isMovable = true
-        isMovableByWindowBackground = true
+        isMovableByWindowBackground = false
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        contentView = NSHostingView(rootView: VoiceStatus(target: .superwhisper)
+        contentView = DraggableHostingView(rootView: VoiceStatus(target: .superwhisper)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Ink.card, in: Capsule())
             .overlay(Capsule().strokeBorder(Ink.strong))
             .preferredColorScheme(.dark))
-        NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: self, queue: .main) { [weak self] _ in
-            guard let self, !self.programmaticMove else { return }
-            self.draggedCenter = NSPoint(x: self.frame.midX, y: self.frame.midY)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown:
+            dragDownScreen = NSEvent.mouseLocation
+            dragStartOrigin = frame.origin
+            didDrag = false
+            super.sendEvent(event)
+        case .leftMouseDragged:
+            if let down = dragDownScreen, let origin = dragStartOrigin {
+                let cur = NSEvent.mouseLocation
+                let dx = cur.x - down.x
+                let dy = cur.y - down.y
+                if didDrag || hypot(dx, dy) >= 3 {
+                    didDrag = true
+                    setFrameOrigin(NSPoint(x: origin.x + dx, y: origin.y + dy))
+                    draggedCenter = NSPoint(x: frame.midX, y: frame.midY)
+                    return
+                }
+            }
+            super.sendEvent(event)
+        case .leftMouseUp:
+            let wasDrag = didDrag
+            dragDownScreen = nil
+            dragStartOrigin = nil
+            didDrag = false
+            if wasDrag {
+                if let cancel = NSEvent.mouseEvent(
+                    with: .leftMouseUp,
+                    location: NSPoint(x: -1000, y: -1000),
+                    modifierFlags: event.modifierFlags,
+                    timestamp: event.timestamp,
+                    windowNumber: windowNumber,
+                    context: nil,
+                    eventNumber: event.eventNumber,
+                    clickCount: 1,
+                    pressure: 0
+                ) {
+                    super.sendEvent(cancel)
+                }
+                return
+            }
+            super.sendEvent(event)
+        default:
+            super.sendEvent(event)
         }
     }
 
     private func targetSize(for phase: VoiceEngine.Phase, bounds: NSRect) -> NSSize {
         switch phase {
-        case .done:
-            return NSSize(width: min(320, bounds.width - 32), height: 48)
+        case .starting, .transcribing:
+            return NSSize(width: min(195, bounds.width - 32), height: 44)
+        case .listening:
+            return NSSize(width: min(286, bounds.width - 32), height: 44)
+        case .done(let label):
+            return NSSize(width: min(label.count > 20 ? 280 : 215, bounds.width - 32), height: 44)
         default:
-            return NSSize(width: min(410, bounds.width - 32), height: 52)
+            return NSSize(width: min(370, bounds.width - 32), height: 46)
         }
     }
 
@@ -4749,9 +4842,7 @@ private final class VoicePillPanel: QuickBarPanel {
             x: min(maxX, max(minX, center.x - size.width / 2)),
             y: min(maxY, max(minY, center.y - size.height / 2))
         )
-        programmaticMove = true
         setFrame(NSRect(origin: origin, size: size), display: true, animate: isVisible)
-        programmaticMove = false
     }
 
     func hide() {
