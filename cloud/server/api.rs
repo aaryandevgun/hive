@@ -549,7 +549,9 @@ pub fn handle(hive: &Arc<Hive>, req: Req) -> Res {
                 hive.db.run("update tokens set node_id='' where node_id=? and hash!=?", args!(nid.clone(), th.clone()));
                 hive.db.run("update tokens set node_id=? where hash=?", args!(nid, th));
             }
-            hive.bump(); Res::json(&json!({"ok":true,"version":hive_protocol::DEVICES}))
+            let (direct_addrs, direct_tls) = crate::p2p::direct_hints();
+            let p2p_info = crate::p2p::endpoint_id(&hive.state).map(|id| json!({"id": id, "direct_addrs": direct_addrs, "direct_tls": direct_tls}));
+            hive.bump(); Res::json(&json!({"ok":true,"version":hive_protocol::DEVICES,"p2p":p2p_info}))
         }
         ("GET", ["api", "node", "next"]) => {
             if let Some(d) = hive.moved_to.lock().unwrap().clone() { return Res::new(410, "application/json", json!({"error":"This Hive Server has moved.","moved_to":d}).to_string()); }

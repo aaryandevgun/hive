@@ -146,7 +146,7 @@ fn install(state: &Path) -> Result<(), String> {
         if !(ok("chown", &["-R", "hive:hive", &dir]) && ok("chmod", &["700", &dir])) {
             return Err(format!("Couldn't chown {dir}"));
         }
-        std::fs::write("/etc/systemd/system/hive-server.service", format!("[Unit]\nDescription=Hive's server\nAfter=network-online.target\n\n[Service]\nUser=hive\nEnvironment=HIVE_STATE={dir} HOME={dir}\nExecStart={} run\nRestart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n\n[Install]\nWantedBy=multi-user.target\n", exe.display())).map_err(|e| format!("Run as root: {e}"))?;
+        std::fs::write("/etc/systemd/system/hive-server.service", format!("[Unit]\nDescription=Hive's server\nAfter=network-online.target\n\n[Service]\nUser=hive\nEnvironment=HIVE_STATE={dir} HOME={dir}\nAmbientCapabilities=CAP_NET_BIND_SERVICE\nExecStart={} run\nRestart=always\nRestartSec=3\nNoNewPrivileges=yes\nProtectHome=yes\nPrivateTmp=yes\n\n[Install]\nWantedBy=multi-user.target\n", exe.display())).map_err(|e| format!("Run as root: {e}"))?;
         if !(ok("systemctl", &["daemon-reload"])
             && ok("systemctl", &["enable", "hive-server"])
             && ok("systemctl", &["restart", "hive-server"]))

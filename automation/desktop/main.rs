@@ -92,6 +92,9 @@ pub(crate) fn open(url: &str) {
 fn connect_p2p(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hive_protocol::Conf, String> {
     let raw = target.trim();
     if let Some(ticket) = hive_protocol::p2p::parse_ticket(raw) {
+        if !ticket.direct.is_empty() {
+            hive_protocol::p2p::save_hints(&p2p::dir().join("p2p-hints.json"), &ticket.endpoint_id, &ticket.direct, &ticket.direct);
+        }
         let door = p2p::open(&ticket.endpoint_id)?;
         let canonical = format!("iroh://{}", ticket.endpoint_id);
         if let Some(c) = existing {

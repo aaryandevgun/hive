@@ -1143,8 +1143,11 @@ name = "hive-protocol"
 version = "0.1.0"
 dependencies = [
  "iroh",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "ureq",
 ]
 

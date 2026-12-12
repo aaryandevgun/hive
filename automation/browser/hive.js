@@ -6,11 +6,12 @@ export const LOCAL = 'http://127.0.0.1:8790';
 export function parseTicket(raw) {
   const s = String(raw || '').trim();
   const rest = s.startsWith('hive://') ? s.slice(7) : s.startsWith('iroh://') ? s.slice(7) : s;
-  let host = rest, code = '';
-  if (rest.includes('#')) { const i = rest.indexOf('#'); host = rest.slice(0, i); code = rest.slice(i + 1); }
-  else if (rest.includes('?')) {
-    const i = rest.indexOf('?'); host = rest.slice(0, i);
-    code = new URLSearchParams(rest.slice(i + 1)).get('code') || '';
+  let beforeHash = rest, code = '';
+  if (rest.includes('#')) { const i = rest.indexOf('#'); beforeHash = rest.slice(0, i); code = rest.slice(i + 1).split('?')[0]; }
+  let host = beforeHash;
+  if (beforeHash.includes('?')) {
+    const i = beforeHash.indexOf('?'); host = beforeHash.slice(0, i);
+    if (!code) code = new URLSearchParams(beforeHash.slice(i + 1)).get('code') || '';
   }
   const id = host.replace(/\/+$/, '').toLowerCase();
   if (!/^[0-9a-f]{64}$/.test(id)) return null;

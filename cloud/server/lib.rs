@@ -343,6 +343,14 @@ pub mod p2p {
         crate::private(&state.join("p2p.json"), v.to_string());
     }
 
+    pub fn direct_hints() -> (Vec<String>, Vec<String>) {
+        SERVER
+            .get()
+            .and_then(|m| m.lock().ok())
+            .and_then(|g| g.as_ref().map(|h| h.direct_hints()))
+            .unwrap_or_default()
+    }
+
     /// Returns an active owner-issued pairing ticket (`hive://<endpoint_id>#<code>`), creating or rotating if needed.
     pub fn pair_ticket(state: &Path, rotate: bool) -> Result<Value, String> {
         let id = endpoint_id(state)
@@ -363,11 +371,16 @@ pub mod p2p {
             v
         });
         let code = entry["code"].as_str().unwrap_or_default();
+        let (direct_addrs, direct_tls) = direct_hints();
+        let primary = if !direct_tls.is_empty() { &direct_tls } else { &direct_addrs };
         Ok(json!({
             "ticket": hive_protocol::p2p::format_ticket(&id, code),
+            "direct_ticket": hive_protocol::p2p::format_ticket_with_direct(&id, code, primary),
             "id": id,
             "code": code,
             "expires": entry["expires"],
+            "direct_addrs": direct_addrs,
+            "direct_tls": direct_tls,
         }))
     }
 
@@ -415,9 +428,16 @@ pub mod p2p {
             match hive_protocol::p2p::start_server(state.join("p2p.key"), bridge_addr, secret) {
                 Ok(handle) => {
                     let id = handle.endpoint_id.clone();
-                    note(&state, &json!({ "id": id, "address": format!("iroh://{id}") }));
-                    let _ = pair_ticket(&state, false);
+                    let (direct_addrs, direct_tls) = handle.direct_hints();
+                    note(&state, &json!({
+                        "id": id,
+                        "address": format!("iroh://{id}"),
+                        "tls_port": handle.tls_port,
+                        "direct_addrs": direct_addrs,
+                        "direct_tls": direct_tls,
+                    }));
                     *SERVER.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(handle);
+                    let _ = pair_ticket(&state, false);
                 }
                 Err(e) => note(&state, &json!({ "error": e })),
             }

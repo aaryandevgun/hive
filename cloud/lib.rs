@@ -152,6 +152,17 @@ pub fn run(c: Conf, node: Node, handle: impl Fn(&str, &Value) -> Result<Value, S
             match call(&c, "POST", "/api/node/hello", Some(&hello), 20) {
                 Ok((200, v)) => {
                     last_hello = Instant::now();
+                    if let Some(pid) = v["p2p"]["id"].as_str().filter(|s| !s.is_empty()) {
+                        let list = |k: &str| {
+                            v["p2p"][k]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(|x| x.as_str().map(String::from))
+                                .collect::<Vec<_>>()
+                        };
+                        p2p::save_hints(&conf_path("p2p-hints"), pid, &list("direct_addrs"), &list("direct_tls"));
+                    }
                     let want = v["version"].as_str().unwrap_or("").to_string();
                     let again = tried.0 != want || tried.1.elapsed() > Duration::from_secs(600);
                     if should_update(DEVICES, &want) && again && !UPDATING.swap(true, SeqCst) {
