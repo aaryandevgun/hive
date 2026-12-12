@@ -192,10 +192,12 @@ pub fn load_hints(path: &Path, endpoint_id: &str) -> (Vec<SocketAddr>, Vec<Socke
 mod runtime {
     use super::{clean_addrs, hints_path_for, is_global_ip, load_hints, ALPN};
     use iroh::{
+        address_lookup::AddrFilter,
         endpoint::{presets, Connection, RecvStream, SendStream},
         protocol::{AcceptError, ProtocolHandler, Router},
         Endpoint, EndpointAddr, EndpointId, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey, Signature,
     };
+    use iroh_mainline_address_lookup::DhtAddressLookup;
     use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
     use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
     use rustls::{CertificateError, ClientConfig, DigitallySignedStruct, DistinguishedName, Error as TlsError, ServerConfig, SignatureScheme};
@@ -505,8 +507,16 @@ mod runtime {
         }
     }
 
-    fn endpoint_builder() -> iroh::endpoint::Builder {
+    fn endpoint_builder(publish_direct: bool) -> iroh::endpoint::Builder {
         let mut b = Endpoint::builder(presets::N0);
+        if !cfg!(test) {
+            let dht = if publish_direct {
+                DhtAddressLookup::builder().addr_filter(AddrFilter::unfiltered())
+            } else {
+                DhtAddressLookup::builder().no_publish()
+            };
+            b = b.address_lookup(dht);
+        }
         if let Ok(raw) = std::env::var("HIVE_RELAY_URL") {
             let urls: Vec<RelayUrl> = raw.split(',').filter_map(|s| s.trim().parse().ok()).collect();
             if !urls.is_empty() {
@@ -526,7 +536,7 @@ mod runtime {
         };
         let mut last_err = String::new();
         for port in ports {
-            let mut b = endpoint_builder().secret_key(key.clone()).alpns(vec![ALPN.to_vec()]);
+            let mut b = endpoint_builder(true).secret_key(key.clone()).alpns(vec![ALPN.to_vec()]);
             if port > 0 {
                 if let Ok(bound) = b.bind_addr(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
                     b = bound;
@@ -781,7 +791,7 @@ mod runtime {
                     }
                 };
                 rt.block_on(async move {
-                    let ep = match endpoint_builder().secret_key(key).bind().await {
+                    let ep = match endpoint_builder(false).secret_key(key).bind().await {
                         Ok(ep) => ep,
                         Err(e) => {
                             let _ = ready_tx.send(Err(e.to_string()));
@@ -1026,5 +1036,23 @@ mod tests {
         drop(proxy);
         drop(srv);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(feature = "p2p")]
+    #[test]
+    fn mainline_dht_lookup_builds_for_server_and_client() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let key = iroh::SecretKey::generate();
+            assert!(iroh_mainline_address_lookup::DhtAddressLookup::builder()
+                .secret_key(key)
+                .addr_filter(iroh::address_lookup::AddrFilter::unfiltered())
+                .build()
+                .is_ok());
+            assert!(iroh_mainline_address_lookup::DhtAddressLookup::builder()
+                .no_publish()
+                .build()
+                .is_ok());
+        });
     }
 }
