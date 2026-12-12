@@ -4309,7 +4309,8 @@ final class VoiceEngine: ObservableObject {
     private var process: Process?
     private var pill: VoicePillPanel?
     private var installing = false
-    private var globalEscMonitor: Any?
+    private var escTap: CFMachPort?
+    private var escTapSource: CFRunLoopSource?
     private var localEscMonitor: Any?
     var localReady: Bool { FileManager.default.isExecutableFile(atPath: stt) }
 
@@ -4346,6 +4347,7 @@ final class VoiceEngine: ObservableObject {
 
     private func stopListeningAndTranscribe(_ destination: Target) {
         guard case .listening = phase else { return }
+        removeEscMonitor()
         recorder?.stop()
         phase = .transcribing
         work = Task { await transcribe(destination) }
@@ -4353,19 +4355,44 @@ final class VoiceEngine: ObservableObject {
 
     private func installEscMonitor() {
         removeEscMonitor()
-        globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { event in
-            guard event.keyCode == 53 else { return }
-            Task { @MainActor in VoiceEngine.shared.handleEscape() }
+        let mask: CGEventMask = 1 << CGEventType.keyDown.rawValue
+        if let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, _ in
+                MainActor.assumeIsolated {
+                    if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                        if let t = VoiceEngine.shared.escTap { CGEvent.tapEnable(tap: t, enable: true) }
+                        return Unmanaged.passUnretained(event)
+                    }
+                    if event.getIntegerValueField(.keyboardEventKeycode) == 53,
+                       VoiceEngine.shared.handleEscape() {
+                        // Swallow Esc so the focused textbox in the underlying app never loses cursor focus.
+                        return nil
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+            },
+            userInfo: nil
+        ) {
+            let source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            CGEvent.tapEnable(tap: tap, enable: true)
+            escTap = tap
+            escTapSource = source
+            return
         }
         localEscMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             guard event.keyCode == 53 else { return event }
-            if VoiceEngine.shared.handleEscape() { return nil }
-            return event
+            return VoiceEngine.shared.handleEscape() ? nil : event
         }
     }
 
     private func removeEscMonitor() {
-        if let m = globalEscMonitor { NSEvent.removeMonitor(m); globalEscMonitor = nil }
+        if let tap = escTap { CFMachPortInvalidate(tap); escTap = nil }
+        if let src = escTapSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes); escTapSource = nil }
         if let m = localEscMonitor { NSEvent.removeMonitor(m); localEscMonitor = nil }
     }
 
@@ -4376,14 +4403,11 @@ final class VoiceEngine: ObservableObject {
         case .listening:
             stopListeningAndTranscribe(.superwhisper)
             return true
-        case .done, .manual, .notice, .micDenied:
+        case .starting:
             cancel()
             return true
-        case .starting, .installing:
-            cancel()
-            return true
-        case .transcribing:
-            return true
+        default:
+            return false
         }
     }
 
@@ -4517,16 +4541,22 @@ final class VoiceEngine: ObservableObject {
     }
 
     private func deliver(_ words: String) {
-        if settings.autoPaste, AXIsProcessTrusted(),
-           let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
-           let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+        if settings.autoPaste, AXIsProcessTrusted() {
             guard copy(words, temporary: !settings.copyClipboard) else { return }
-            down.flags = .maskCommand
-            up.flags = .maskCommand
-            down.post(tap: .cghidEventTap)
-            up.post(tap: .cghidEventTap)
-            let label = settings.copyClipboard ? "Pasted & copied to clipboard" : "Pasted into active app"
+            let label = settings.copyClipboard ? "Pasted · Copied to clipboard" : "Pasted"
             finish(label, words)
+            // Brief 45ms pasteboard settle so Chromium/Electron/Antigravity textboxes always read the new clipboard before ⌘V.
+            Task {
+                try? await Task.sleep(for: .milliseconds(45))
+                if let down = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: true),
+                   let up = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: false) {
+                    down.flags = .maskCommand
+                    up.flags = .maskCommand
+                    down.post(tap: .cghidEventTap)
+                    try? await Task.sleep(for: .milliseconds(15))
+                    up.post(tap: .cghidEventTap)
+                }
+            }
         } else {
             copyManually(words)
         }
@@ -4534,7 +4564,7 @@ final class VoiceEngine: ObservableObject {
 
     func copyManually(_ words: String) {
         if copy(words, temporary: false) {
-            finish("Copied to clipboard — press ⌘V to paste", words)
+            finish("Copied to clipboard", words)
         }
     }
 
@@ -4563,8 +4593,12 @@ final class VoiceEngine: ObservableObject {
     }
 
     private func finish(_ label: String, _ words: String) {
-        // Keep the full transcript open in the floating window until the user presses Esc or closes it.
+        removeEscMonitor()
         phase = .done(label, words)
+        work = Task {
+            try? await Task.sleep(for: .seconds(2.0))
+            if !Task.isCancelled { cancel() }
+        }
     }
 }
 
@@ -4593,138 +4627,67 @@ private struct VoiceMic: View {
 private struct VoiceStatus: View {
     let target: VoiceEngine.Target
     @ObservedObject private var voice = VoiceEngine.shared
-    @State private var justCopied = false
     private var pill: Bool { target == .superwhisper }
 
     var body: some View {
         if voice.target == target {
-            if pill, let expanded = expandedTranscript {
-                VStack(alignment: .leading, spacing: 0) {
-                    HStack(spacing: 8) {
-                        Image(systemName: expanded.copied ? "checkmark.circle.fill" : "doc.on.clipboard")
-                            .foregroundStyle(expanded.copied ? Ink.good : Ink.honey)
-                            .font(.system(size: 13))
-                        Text(expanded.label)
-                            .font(inter(12.5, .medium))
-                            .foregroundStyle(Ink.text)
-                            .lineLimit(1)
-                        Spacer(minLength: 8)
-                        Button {
-                            voice.copyManually(expanded.words)
-                            justCopied = true
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { justCopied = false }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: justCopied ? "checkmark" : "doc.on.doc").font(.system(size: 11))
-                                Text(justCopied ? "Copied" : "Copy")
-                            }
-                            .font(inter(12, .medium))
-                            .foregroundStyle(justCopied ? Ink.good : Ink.honey)
-                            .padding(.horizontal, 8).padding(.vertical, 4)
-                            .background(Ink.hover, in: Capsule())
-                        }
-                        Text("Esc")
-                            .font(inter(11, .medium))
-                            .foregroundStyle(Ink.faint)
-                            .padding(.horizontal, 6).padding(.vertical, 3)
-                            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(Ink.line))
-                        Button { voice.cancel() } label: {
-                            Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
-                                .frame(width: 22, height: 22).contentShape(Rectangle())
-                        }.help("Close (Esc)")
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 11)
-                    .background(Ink.side)
-                    Divider().overlay(Ink.line)
-                    ScrollView {
-                        Text(expanded.words)
-                            .font(inter(15, .regular))
-                            .foregroundStyle(Ink.text)
-                            .lineSpacing(5)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(18)
-                    }
-                    Divider().overlay(Ink.line)
-                    HStack(spacing: 8) {
-                        Image(systemName: "hand.draw").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
-                        Text("Drag anywhere on header to move · Press Esc to close · fn+Shift to dictate again")
-                            .font(inter(11.5, .regular))
-                            .foregroundStyle(Ink.faint)
-                            .lineLimit(1)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16).padding(.vertical, 8)
+            HStack(spacing: 9) {
+                if pill {
+                    Image(systemName: "line.3.horizontal").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
                 }
-                .buttonStyle(HandPlain())
-            } else {
-                HStack(spacing: 9) {
+                switch voice.phase {
+                case .starting:
+                    Spinner()
+                    Text("Starting mic…")
+                case .listening(let start):
+                    Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
+                        .symbolEffect(.pulse, options: .repeating)
+                    TimelineView(.periodic(from: start, by: 1)) { tick in
+                        let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
+                        Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
+                    }
+                    Text(pill ? "Listening · Esc to transcribe" : "Listening")
                     if pill {
-                        Image(systemName: "line.3.horizontal").font(.system(size: 10.5)).foregroundStyle(Ink.faint)
+                        Spacer(minLength: 4)
+                        Button("Transcribe") { voice.toggle(target) }
+                            .foregroundStyle(Ink.honey)
+                            .padding(.horizontal, 8).padding(.vertical, 3)
+                            .background(Ink.hover, in: Capsule())
                     }
-                    switch voice.phase {
-                    case .starting:
-                        Spinner()
-                        Text("Starting mic…")
-                    case .listening(let start):
-                        Image(systemName: "circle.fill").foregroundStyle(.red).font(.system(size: 9))
-                            .symbolEffect(.pulse, options: .repeating)
-                        TimelineView(.periodic(from: start, by: 1)) { tick in
-                            let seconds = max(0, Int(tick.date.timeIntervalSince(start)))
-                            Text(String(format: "%d:%02d", seconds / 60, seconds % 60)).monospacedDigit()
-                        }
-                        Text(pill ? "Listening · Esc to transcribe" : "Listening")
-                        if pill {
-                            Spacer(minLength: 4)
-                            Button("Transcribe") { voice.toggle(target) }
-                                .foregroundStyle(Ink.honey)
-                                .padding(.horizontal, 8).padding(.vertical, 3)
-                                .background(Ink.hover, in: Capsule())
-                        }
-                    case .transcribing:
-                        Spinner()
-                        Text("Transcribing…")
-                    case .installing:
-                        Spinner()
-                        Text("Downloading voice model (~640 MB)…")
-                    case .micDenied:
-                        Text(pill ? "Allow mic in Settings" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
-                        Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
-                            .foregroundStyle(Ink.honey).fixedSize()
-                    case .notice(let note):
-                        Text(note).foregroundStyle(Ink.muted)
-                        if !voice.localReady {
-                            Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
-                                .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
-                        }
-                        Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
-                            .foregroundStyle(Ink.honey).fixedSize()
-                    case .done(let label, let snippet):
-                        Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
-                        Text(label).fixedSize()
-                        Text(snippet).foregroundStyle(Ink.muted)
-                    case .manual(let words):
-                        Text(words)
-                        Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
+                case .transcribing:
+                    Spinner()
+                    Text("Transcribing…")
+                case .installing:
+                    Spinner()
+                    Text("Downloading voice model (~640 MB)…")
+                case .micDenied:
+                    Text(pill ? "Allow mic in Settings" : "Allow mic in System Settings").foregroundStyle(Ink.muted)
+                    Button(pill ? "Open Settings" : "Open Mic Settings") { voice.openMicSettings() }
+                        .foregroundStyle(Ink.honey).fixedSize()
+                case .notice(let note):
+                    Text(note).foregroundStyle(Ink.muted)
+                    if !voice.localReady {
+                        Button(pill ? "Download" : "Download (~640 MB)") { voice.installLocal() }
+                            .help("Download local voice model (~640 MB)").foregroundStyle(Ink.honey).fixedSize()
                     }
-                    Button { voice.cancel() } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
-                            .frame(width: 22, height: 22).contentShape(Rectangle())
-                    }.help(voice.phase == .installing ? "Hide" : "Cancel")
+                    Button(pill ? "Settings" : "Voice Settings") { voice.openSettings() }
+                        .foregroundStyle(Ink.honey).fixedSize()
+                case .done(let label, _):
+                    Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.good)
+                    Text(label).fixedSize()
+                case .manual(let words):
+                    Text(words)
+                    Button("Copy") { voice.copyManually(words) }.foregroundStyle(Ink.honey).fixedSize()
                 }
-                .buttonStyle(HandPlain()).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
-                .padding(.horizontal, pill ? 14 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
-                .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
-                .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
+                Button { voice.cancel() } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.muted)
+                        .frame(width: 22, height: 22).contentShape(Rectangle())
+                }.help(voice.phase == .installing ? "Hide" : "Cancel")
             }
-        }
-    }
-
-    private var expandedTranscript: (label: String, words: String, copied: Bool)? {
-        switch voice.phase {
-        case .done(let label, let words): return (label, words, true)
-        case .manual(let words): return ("Transcript ready — click Copy or press ⌘C", words, false)
-        default: return nil
+            .buttonStyle(HandPlain()).font(inter(12.5, .medium)).foregroundStyle(Ink.text).lineLimit(1)
+            .padding(.horizontal, pill ? 14 : 16).padding(.bottom, target == .quickBar ? 12 : 0)
+            .onAppear { if target == .quickBar { QuickBar.shared.resize() } }
+            .onDisappear { if target == .quickBar { QuickBar.shared.resize() } }
         }
     }
 }
@@ -4735,7 +4698,7 @@ private final class VoicePillPanel: QuickBarPanel {
     private var programmaticMove = false
 
     init() {
-        super.init(contentRect: NSRect(x: 0, y: 0, width: 410, height: 54),
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 410, height: 52),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -4749,8 +4712,8 @@ private final class VoicePillPanel: QuickBarPanel {
         hasShadow = true
         contentView = NSHostingView(rootView: VoiceStatus(target: .superwhisper)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Ink.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Ink.strong))
+            .background(Ink.card, in: Capsule())
+            .overlay(Capsule().strokeBorder(Ink.strong))
             .preferredColorScheme(.dark))
         NotificationCenter.default.addObserver(forName: NSWindow.didMoveNotification, object: self, queue: .main) { [weak self] _ in
             guard let self, !self.programmaticMove else { return }
@@ -4760,18 +4723,10 @@ private final class VoicePillPanel: QuickBarPanel {
 
     private func targetSize(for phase: VoiceEngine.Phase, bounds: NSRect) -> NSSize {
         switch phase {
-        case .done(_, let words), .manual(let words):
-            let width = min(600, max(480, bounds.width - 64))
-            let charsPerLine = max(44, Int((width - 44) / 8.2))
-            let lines = words.split(separator: "\n", omittingEmptySubsequences: false).reduce(0) { acc, seg in
-                acc + max(1, Int(ceil(Double(max(1, seg.count)) / Double(charsPerLine))))
-            }
-            let textHeight = CGFloat(lines) * 24 + 44
-            let chromeHeight: CGFloat = 86
-            let maxHeight = max(240, bounds.height - 96)
-            return NSSize(width: width, height: min(maxHeight, max(190, textHeight + chromeHeight)))
+        case .done:
+            return NSSize(width: min(320, bounds.width - 32), height: 48)
         default:
-            return NSSize(width: min(420, bounds.width - 32), height: 54)
+            return NSSize(width: min(410, bounds.width - 32), height: 52)
         }
     }
 
