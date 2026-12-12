@@ -1115,7 +1115,7 @@ final class IdeStore: ObservableObject {
     }
     func reinstallServer() {
         guard !reinstalling else { return }
-        reinstalling = true; reinstallResult = ""; reinstallFailed = false; statusNote = "Testing & rebuilding Hive Server…"
+        reinstalling = true; reinstallResult = ""; reinstallFailed = false; statusNote = "Updating Hive Server…"
         Task {
             defer { reinstalling = false }
             if let r = await api("POST", "/api/reinstall", body: ["pull": true], timeout: 600) as? [String: Any] {
@@ -1125,7 +1125,7 @@ final class IdeStore: ObservableObject {
                 let kept = msg.range(of: #"\(kept local branch [^)]*\)"#, options: .regularExpression).map { String(msg[$0]) }
                 let waits = msg.contains("restart right after")   // an Orchestrator reply is in flight; the server restarts after it
                 let how = kept ?? (from.isEmpty || to.isEmpty ? "" : from == to ? "(already on latest main)" : "(updated from \(from.prefix(7)))")
-                reinstallResult = [(waits ? "Rebuilt" : "Rebuilt & restarted") + (to.isEmpty ? "" : " at \(to.prefix(7))"), how,
+                reinstallResult = [(waits ? "Updated server" : "Updated & restarted server") + (to.isEmpty ? "" : " at \(to.prefix(7))"), how,
                                    waits ? "· restarts once the current reply is saved" : ""].filter { !$0.isEmpty }.joined(separator: " ")
                 flash(reinstallResult)   // the change list shows under the button
                 showBuild(!from.isEmpty && from != to ? "What changed · \(from) → \(to)" : "Latest in this build · \(to)", r)
@@ -1133,10 +1133,10 @@ final class IdeStore: ObservableObject {
                 // The server's own error; a long test or build log keeps its first line and the last few, where cargo says what broke.
                 let lines = lastFailure.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
                 reinstallFailed = true
-                reinstallResult = lines.isEmpty ? "Reinstall failed or server unreachable."
-                    : lines.count == 1 ? "Reinstall failed: \(lines[0])"
+                reinstallResult = lines.isEmpty ? "Server update failed or server unreachable."
+                    : lines.count == 1 ? "Server update failed: \(lines[0])"
                     : (lines.count > 6 ? [lines[0], "…"] + lines.suffix(4) : lines).joined(separator: "\n")
-                if statusNote == "Testing & rebuilding Hive Server…" { flash("Reinstall failed or server unreachable.") }
+                if statusNote == "Updating Hive Server…" { flash("Server update failed or server unreachable.") }
             }
         }
     }
@@ -3425,8 +3425,8 @@ struct DevicesPage: View {
                 HStack(spacing: 12) {
                     Image(systemName: "server.rack").font(.system(size: 15)).foregroundStyle(Ink.muted).frame(width: 24)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Rebuild & restart server").font(inter(14, .medium))
-                        Text("Pull latest main (when clean), run workspace tests, rebuild, and restart.").font(inter(12)).foregroundStyle(Ink.faint)
+                        Text("Update Hive Server").font(inter(14, .medium))
+                        Text("Updates and restarts Hive Server (not this desktop app).").font(inter(12)).foregroundStyle(Ink.faint)
                         if !s.reinstalling && !s.reinstallResult.isEmpty {
                             Text(s.reinstallResult).font(inter(12.5, .medium)).foregroundStyle(s.reinstallFailed ? Ink.alert : Ink.good)
                                 .lineSpacing(2).fixedSize(horizontal: false, vertical: true).textSelection(.enabled).padding(.top, 4)
@@ -3436,7 +3436,7 @@ struct DevicesPage: View {
                     Button { s.reinstallServer() } label: {
                         HStack(spacing: 6) {
                             if s.reinstalling { Spinner() }
-                            Text(s.reinstalling ? "Reinstalling…" : "Reinstall")
+                            Text(s.reinstalling ? "Updating…" : "Update Server")
                         }
                     }.buttonStyle(Pill()).disabled(s.reinstalling)
                 }.padding(.horizontal, 14).padding(.vertical, 12)
@@ -3682,420 +3682,6 @@ final class ApprovalHUD {
     func resize(_ size: CGSize) {
         guard let panel else { return }
         if let f = NSScreen.main?.visibleFrame { panel.setFrame(NSRect(x: f.maxX - size.width - 16, y: f.maxY - size.height - 16, width: size.width, height: size.height), display: true) }
-    }
-}
-
-// MARK: - Point at Screen
-
-nonisolated enum ScreenPointerMath {
-    static func cgToAppKit(_ cgRect: CGRect, primaryHeight: CGFloat) -> CGRect {
-        CGRect(x: cgRect.minX, y: primaryHeight - cgRect.maxY, width: cgRect.width, height: cgRect.height)
-    }
-    static func appKitToCG(_ nsPoint: CGPoint, primaryHeight: CGFloat) -> CGPoint {
-        CGPoint(x: nsPoint.x, y: primaryHeight - nsPoint.y)
-    }
-    static func dragSelectionRect(start: CGPoint, end: CGPoint) -> CGRect {
-        CGRect(x: min(start.x, end.x), y: min(start.y, end.y), width: abs(start.x - end.x), height: abs(start.y - end.y))
-    }
-    static func anchorCardFrame(target: CGRect, cardSize: CGSize, visibleFrame: CGRect, gap: CGFloat = 10) -> CGRect {
-        let bounds = visibleFrame.insetBy(dx: 12, dy: 12)
-        let w = min(cardSize.width, bounds.width), h = min(cardSize.height, bounds.height)
-        let below = target.minY - gap - h
-        let y = below >= bounds.minY ? below : target.maxY + gap
-        return CGRect(x: min(max(target.midX - w / 2, bounds.minX), bounds.maxX - w),
-                      y: min(max(y, bounds.minY), bounds.maxY - h), width: w, height: h)
-    }
-    static func isSensitiveRole(role: String, subrole: String) -> Bool {
-        [role, subrole].contains { $0.localizedCaseInsensitiveContains("secure") || $0.localizedCaseInsensitiveContains("password") }
-    }
-    static func truncateContext(_ text: String, maxChars: Int = 3500) -> String { String(text.prefix(max(0, maxChars))) }
-}
-
-private struct PointTarget {
-    var rect: CGRect, pid: pid_t = 0, window = "", url = "", preview = "", surrounding = ""
-    var windowRect = CGRect.zero, sensitive = false, region = false
-}
-
-// Keep cross-process Accessibility calls off the event tap's main run loop.
-private actor ScreenProbe {
-    private let system = AXUIElementCreateSystemWide()
-    private var enhanced = Set<pid_t>()
-    private struct Node {
-        let element: AXUIElement
-        init(_ element: AXUIElement) { self.element = element; AXUIElementSetMessagingTimeout(element, 0.15) }
-        func attribute(_ name: String) -> CFTypeRef? {
-            var value: CFTypeRef?
-            return AXUIElementCopyAttributeValue(element, name as CFString, &value) == .success ? value : nil
-        }
-        func node(_ key: String) -> Node? {
-            guard let v = attribute(key), CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
-            return Node(v as! AXUIElement)
-        }
-        var frame: CGRect? {
-            var p = CGPoint.zero, s = CGSize.zero
-            guard let pos = attribute("AXPosition"), let size = attribute("AXSize"),
-                  CFGetTypeID(pos) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID(),
-                  AXValueGetValue(pos as! AXValue, .cgPoint, &p), AXValueGetValue(size as! AXValue, .cgSize, &s),
-                  s.width > 0, s.height > 0 else { return nil }
-            return CGRect(origin: p, size: s)
-        }
-        func string(_ key: String) -> String {
-            let v = attribute(key)
-            return (v as? URL)?.absoluteString ?? v as? String ?? ""
-        }
-        var role: String { string("AXRole") }
-        var sensitive: Bool {
-            let name = role
-            var subrole: CFTypeRef?
-            let status = AXUIElementCopyAttributeValue(element, "AXSubrole" as CFString, &subrole)
-            return name.isEmpty || ![.success, .attributeUnsupported, .noValue].contains(status)
-                || ScreenPointerMath.isSensitiveRole(role: name, subrole: subrole as? String ?? "")
-        }
-        var text: String {
-            guard !sensitive else { return "" }
-            let keys = ["AXTextField", "AXTextArea", "AXStaticText"].contains(role) ? ["AXValue", "AXTitle", "AXDescription"] : ["AXTitle", "AXDescription"]
-            return keys.lazy.map { string($0) }.first { !$0.isEmpty }.map { String($0.prefix(3500)) } ?? ""
-        }
-        var children: [AXUIElement]? {
-            var value: CFTypeRef?
-            switch AXUIElementCopyAttributeValue(element, "AXChildren" as CFString, &value) {
-            case .success: return value as? [AXUIElement]
-            case .attributeUnsupported, .noValue: return []
-            default: return nil
-            }
-        }
-    }
-
-    // Check the entire padded crop, including adjacent fields. Skip images on incomplete traversal.
-    private func safe(_ node: Node, crop: CGRect, budget: inout Int, deadline: Date) -> Bool {
-        budget -= 1
-        guard budget >= 0, Date() < deadline else { return false }
-        if let frame = node.frame, !frame.intersects(crop) { return true }
-        guard !node.sensitive, let children = node.children else { return false }
-        return children.allSatisfy { safe(Node($0), crop: crop, budget: &budget, deadline: deadline) }
-    }
-
-    func hit(_ p: CGPoint, region: CGRect? = nil, lock: Bool = false) -> PointTarget {
-        var target = PointTarget(rect: region ?? CGRect(x: p.x - 9, y: p.y - 9, width: 18, height: 18), region: region != nil)
-        var leaf: AXUIElement?, pid: pid_t = 0
-        AXUIElementSetMessagingTimeout(system, 0.15)
-        guard AXUIElementCopyElementAtPosition(system, Float(p.x), Float(p.y), &leaf) == .success, let leaf,
-              AXUIElementGetPid(leaf, &pid) == .success, pid != getpid() else { return target }
-        target.pid = pid
-        if enhanced.insert(pid).inserted {
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.15)
-            AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
-        let original = Node(leaf)
-        var chain = [original], selected = 0
-        if region == nil, let rect = original.frame { target.rect = rect }
-        let tiny = target.rect.width < 80 || target.rect.height < 22
-        for level in 1...(lock ? 12 : 3) {
-            guard let parent = chain.last?.node("AXParent"), parent.role != "AXApplication" else { break }
-            chain.append(parent)
-            if level <= 3, tiny, selected == 0, region == nil, ["AXCell","AXRow","AXGroup"].contains(parent.role),
-               let r = parent.frame, r.width < 1400, r.height < 380 { target.rect = r; selected = level }
-            if parent.role == "AXWindow" { break }
-        }
-        if chain.contains(where: \.sensitive) { target.sensitive = true; target.preview = "Protected field"; return target }
-        target.preview = original.text
-        if target.preview.isEmpty && selected > 0 { target.preview = chain[selected].text }
-        guard lock else { return target }
-        if let window = original.node("AXWindow") ?? chain.last(where: { $0.role == "AXWindow" }) {
-            target.window = window.string("AXTitle")
-            chain.append(window)
-            var budget = 450
-            if let frame = window.frame, safe(window, crop: target.rect.insetBy(dx: -12, dy: -12), budget: &budget, deadline: Date().addingTimeInterval(0.65)) {
-                target.windowRect = frame
-            }
-        }
-        target.url = chain.lazy.flatMap { [$0.string("AXURL"), $0.string("AXDocument")] }.first { !$0.isEmpty } ?? ""
-        var context = [String]()
-        for (child, parent) in zip(chain, chain.dropFirst()).prefix(3) {
-            let siblings = parent.children ?? []
-            let index = siblings.firstIndex { CFEqual($0, child.element) } ?? 0
-            let nearby = siblings.dropFirst(max(0, index - 5)).prefix(11)
-            for value in [parent.text] + nearby.map({ Node($0).text }) where !value.isEmpty && value != target.preview && !context.contains(value) {
-                context.append(value)
-            }
-        }
-        target.surrounding = ScreenPointerMath.truncateContext(context.joined(separator: "\n"))
-        return target
-    }
-}
-
-@MainActor final class ScreenPointer: ObservableObject {
-    static let shared = ScreenPointer()
-    private let probe = ScreenProbe()
-    private var panels: [NSPanel] = [], card: QuickBarPanel?
-    private var tap: CFMachPort?, monitor: Any?, picking: Task<Void, Never>?, request: Task<Void, Never>?
-    private var start: CGPoint?, target = PointTarget(rect: .zero)
-    var hint: String { tap == nil ? "Drag a region · Esc to cancel" : "Click to point · Drag a region · Esc to cancel" }
-    private var png: Data?, path = ""
-    private var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
-    @Published var rect = CGRect.zero
-    @Published var preview = ""
-    @Published var app = ""
-    @Published var icon: NSImage?
-    @Published var text = ""
-    @Published var sending = false
-    @Published var history: [ChatEntry] = []
-    @Published var locked = false
-    private weak var field: NSTextField?
-
-    var active: Bool { !panels.isEmpty }
-    func close() {
-        stopInput(); request?.cancel(); request = nil
-        card?.orderOut(nil); card = nil
-        panels.forEach { $0.orderOut(nil) }; panels.removeAll()
-        start = nil; rect = .zero; locked = false; target = PointTarget(rect: .zero)
-        png = nil; path = ""; text = ""; sending = false; history = []; preview = ""; app = ""; icon = nil
-    }
-    private func stopInput() {
-        picking?.cancel(); picking = nil
-        if let tap { CFMachPortInvalidate(tap); self.tap = nil }
-        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
-    }
-    private func panel(_ frame: CGRect) -> QuickBarPanel {
-        let p = QuickBarPanel(contentRect: frame, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        p.level = .screenSaver; p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
-        p.isOpaque = false; p.backgroundColor = .clear; p.hidesOnDeactivate = false; p.hasShadow = false
-        return p
-    }
-    func pick() {
-        close(); QuickBar.shared.hide()
-        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .rightMouseUp, .keyDown]
-        let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
-            MainActor.assumeIsolated {
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let tap = ScreenPointer.shared.tap { CGEvent.tapEnable(tap: tap, enable: true) }
-                    return Unmanaged.passUnretained(event)
-                }
-                return ScreenPointer.shared.handle(event) ? nil : Unmanaged.passUnretained(event)
-            }
-        }, userInfo: nil)
-        if let tap {
-            CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
-            CGEvent.tapEnable(tap: tap, enable: true)
-        } else {
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown,.leftMouseUp,.leftMouseDragged,.rightMouseDown,.rightMouseUp,.keyDown]) { event in
-                guard let cg = event.cgEvent else { return event }
-                return MainActor.assumeIsolated { ScreenPointer.shared.handle(cg) } ? nil : event
-            }
-        }
-        for screen in NSScreen.screens {
-            let p = panel(screen.frame)
-            p.ignoresMouseEvents = tap != nil
-            p.contentView = FirstClickHostingView(rootView: PointOverlay(pointer: self, screen: screen))
-            p.setFrame(screen.frame, display: true); p.orderFrontRegardless(); panels.append(p)
-        }
-        guard tap != nil else { panels.first?.makeKeyAndOrderFront(nil); return }
-        picking = Task {
-            while !Task.isCancelled {
-                if start == nil {
-                    let p = ScreenPointerMath.appKitToCG(NSEvent.mouseLocation, primaryHeight: primaryHeight)
-                    let hit = await probe.hit(p)
-                    if !Task.isCancelled && start == nil { highlight(hit) }
-                }
-                try? await Task.sleep(for: .milliseconds(33))
-            }
-        }
-    }
-    private func highlight(_ hit: PointTarget) {
-        if hit.pid != target.pid {
-            let running = hit.pid == 0 ? nil : NSRunningApplication(processIdentifier: hit.pid)
-            app = running?.localizedName ?? ""; icon = running?.icon
-        }
-        target = hit
-        let box = ScreenPointerMath.cgToAppKit(hit.rect, primaryHeight: primaryHeight)
-        if rect != box { rect = box }
-        let label = String(hit.preview.prefix(100)).replacingOccurrences(of: "\n", with: " ")
-        if preview != label { preview = label }
-    }
-    private func handle(_ event: CGEvent) -> Bool {
-        let point = event.location
-        switch event.type {
-        case .keyDown:
-            guard event.getIntegerValueField(.keyboardEventKeycode) == 53 else { return false }
-            close()
-        case .rightMouseDown: break
-        case .rightMouseUp: close()
-        case .leftMouseDown: start = point
-        case .leftMouseDragged, .leftMouseUp:
-            guard let start else { return true }
-            let box = ScreenPointerMath.dragSelectionRect(start: start, end: point)
-            let region = box.width >= 4 && box.height >= 4 ? box : nil
-            if event.type == .leftMouseDragged {
-                if let region { rect = ScreenPointerMath.cgToAppKit(region, primaryHeight: primaryHeight); preview = "Region" }
-            } else {
-                stopInput(); locked = true
-                panels.forEach { $0.ignoresMouseEvents = true }
-                let center = region.map { CGPoint(x: $0.midX, y: $0.midY) } ?? start
-                picking = Task {
-                    let hit = await probe.hit(center, region: region, lock: true)
-                    guard !Task.isCancelled else { return }
-                    highlight(hit)
-                    guard let screen = NSScreen.screens.first(where: { $0.frame.contains(CGPoint(x: rect.midX, y: rect.midY)) }) ?? NSScreen.main else { close(); return }
-                    let crop = await screenshot(hit, screen)
-                    guard !Task.isCancelled else { return }
-                    png = crop
-                    let p = panel(frame(expanded: false, screen: screen))
-                    p.hasShadow = true; card = p
-                    let host = FirstClickHostingView(rootView: PointCard(pointer: self))
-                    host.sizingOptions = []; p.contentView = host
-                    p.makeKeyAndOrderFront(nil)
-                    await Task.yield()
-                    if !Task.isCancelled { p.makeFirstResponder(field) }
-                }
-            }
-        default: return false
-        }
-        return true
-    }
-    private func screenshot(_ hit: PointTarget, _ screen: NSScreen) async -> Data? {
-        guard !hit.sensitive, !hit.windowRect.isEmpty, CGPreflightScreenCaptureAccess(),
-              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-              let content = try? await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true),
-              let display = content.displays.first(where: { $0.displayID == id }) else { return nil }
-        let matches = content.windows.filter { $0.owningApplication?.processID == hit.pid && $0.frame.equalTo(hit.windowRect) }
-        guard matches.count == 1, let window = matches.first else { return nil }
-        // Include only the inspected window, excluding Hive overlays and unrelated windows.
-        let filter = SCContentFilter(display: display, including: [window])
-        let crop = hit.rect.insetBy(dx: -12, dy: -12).intersection(display.frame)
-        guard !crop.isEmpty else { return nil }
-        let config = SCStreamConfiguration()
-        config.sourceRect = crop.offsetBy(dx: -display.frame.minX, dy: -display.frame.minY)
-        config.width = Int(ceil(crop.width * screen.backingScaleFactor)); config.height = Int(ceil(crop.height * screen.backingScaleFactor))
-        config.showsCursor = false
-        guard let image = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) else { return nil }
-        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
-    }
-    private func frame(expanded: Bool, screen: NSScreen) -> CGRect {
-        ScreenPointerMath.anchorCardFrame(target: rect, cardSize: expanded ? CGSize(width: 440, height: 480) : CGSize(width: 420, height: 52), visibleFrame: screen.visibleFrame)
-    }
-    func bind(_ f: NSTextField) { field = f }
-    func send() {
-        let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !sending else { return }
-        if history.isEmpty, let screen = card?.screen {
-            let next = frame(expanded: true, screen: screen)
-            NSAnimationContext.runAnimationGroup { $0.duration = 0.2; card?.animator().setFrame(next, display: true) }
-        }
-        let prior = history.suffix(6).map { ["who": $0.who, "text": String($0.text.prefix(2000))] }
-        history.append(ChatEntry(id: history.count, who: "owner", text: q)); text = ""; sending = true
-        request = Task {
-            let store = IdeStore.shared
-            defer { if !Task.isCancelled { sending = false; card?.makeFirstResponder(field) } }
-            if let png {
-                let result = await store.api("POST", "/api/files?node=mac&name=screen-point.png", body: ["data": png.base64EncodedString()], timeout: 120) as? [String: Any]
-                guard !Task.isCancelled else { return }
-                guard let uploaded = result?["path"] as? String, !uploaded.isEmpty else {
-                    history.append(ChatEntry(id: history.count, who: "hive", text: "Screenshot upload failed. Try again.")); text = q; return
-                }
-                path = uploaded; self.png = nil
-            }
-            let r = target.rect
-            let context: [String: Any] = ["app": app, "window": target.window, "url": target.url, "preview": target.preview,
-                "surrounding": target.surrounding, "region": target.region, "screenshot": path,
-                "rect": ["x": r.minX, "y": r.minY, "width": r.width, "height": r.height]]
-            let answer = await store.ask(q + (path.isEmpty ? "" : "\n\nAttachment: \(path)"),
-                context: ["pointed": true, "app": app, "url": target.url, "screen_context": context, "history": prior])
-            guard !Task.isCancelled else { return }
-            history.append(ChatEntry(id: history.count, who: "hive", text: answer.reply))
-            for t in answer.tasks { history.append(ChatEntry(id: history.count, who: "task", text: t.title, task: t.id)) }
-        }
-    }
-    func open(_ id: Int? = nil) {
-        close()
-        if let id { IdeStore.shared.open(task: id) } else { IdeStore.shared.openHive(); IdeStore.shared.dashboard = false }
-        NSApp.activate()
-        NSApp.windows.first { $0.canBecomeMain }?.makeKeyAndOrderFront(nil)
-    }
-}
-
-private struct PointOverlay: View {
-    @ObservedObject var pointer: ScreenPointer
-    let screen: NSScreen
-    var body: some View {
-        let f = screen.frame, r = pointer.rect
-        let x = r.midX - f.minX, y = f.maxY - r.midY
-        ZStack(alignment: .top) {
-            Color.black.opacity(pointer.locked ? 0 : 0.01)
-            if !r.isEmpty && f.intersects(r) {
-                let box = RoundedRectangle(cornerRadius: 8)
-                box.fill(Ink.honey.opacity(0.09)).overlay(box.stroke(Ink.honey, lineWidth: 2))
-                    .shadow(color: Ink.honey.opacity(0.42), radius: 6)
-                    .frame(width: r.width, height: r.height).position(x: x, y: y)
-                if !pointer.app.isEmpty {
-                    HStack(spacing: 6) {
-                        if let icon = pointer.icon { Image(nsImage: icon).resizable().frame(width: 16, height: 16) }
-                        Text(pointer.app).font(inter(12, .bold)).layoutPriority(1)
-                        Text(pointer.preview).font(inter(12)).foregroundStyle(Ink.muted)
-                    }.lineLimit(1).padding(.horizontal, 10).frame(height: 30).background(Ink.bg, in: Capsule())
-                    .frame(maxWidth: 340).shadow(radius: 5).position(x: min(max(176, x), f.width - 176), y: max(20, f.maxY - r.maxY - 23))
-                }
-            }
-            if !pointer.locked {
-                Text(pointer.hint).font(inter(12, .medium))
-                    .padding(.horizontal, 14).padding(.vertical, 7).background(Ink.card.opacity(0.94), in: Capsule())
-                    .padding(.top, f.maxY - screen.visibleFrame.maxY + 10)
-            }
-        }.foregroundStyle(Ink.text)
-    }
-}
-
-private struct PointCard: View {
-    @ObservedObject var pointer: ScreenPointer
-    private var close: some View { IconButton(icon: "xmark", help: "Close", tap: pointer.close) }
-    private var scope: some View { IconButton(icon: "scope", help: "Point again", tap: pointer.pick) }
-    var body: some View {
-        let expanded = !pointer.history.isEmpty
-        VStack(spacing: 0) {
-            if expanded {
-                HStack {
-                    close; Spacer(); scope
-                    Button("↗ Open in Hive") { pointer.open() }.font(inter(12)).buttonStyle(HandPlain())
-                }.overlay { HStack { Logo(size: 18); Text("Hive").font(inter(14, .bold)) } }.padding(10)
-                Hair()
-                ScrollViewReader { reader in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(pointer.history) { e in
-                                if e.who == "owner" {
-                                    HStack(alignment: .top, spacing: 6) {
-                                        if let icon = pointer.icon { Image(nsImage: icon).resizable().frame(width: 18, height: 18) }
-                                        Text(e.text)
-                                    }.padding(10).background(Ink.on, in: RoundedRectangle(cornerRadius: 14))
-                                    .frame(maxWidth: .infinity, alignment: .trailing)
-                                } else if e.task > 0 {
-                                    Button("#\(e.task)  \(e.text)") { pointer.open(e.task) }.buttonStyle(Pill()).lineLimit(1)
-                                } else {
-                                    Text(Prose.inline(e.text)).lineSpacing(3).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
-                            if pointer.sending { Spinner() }
-                            Color.clear.frame(height: 1).id("end")
-                        }.frame(maxWidth: .infinity, alignment: .leading).padding(16)
-                    }.onChange(of: pointer.history.count) { _, _ in reader.scrollTo("end") }
-                }
-                Hair()
-            }
-            HStack(spacing: 6) {
-                if !expanded { scope }
-                QuickTextField(text: $pointer.text, placeholder: expanded ? "Ask a follow-up…" : "Ask about this…", onBind: pointer.bind, onSubmit: pointer.send, onEscape: pointer.close)
-                    .frame(height: 24)
-                Button(action: pointer.send) {
-                    Image(systemName: "arrow.up").font(.system(size: 14, weight: .bold)).foregroundStyle(Ink.onHoney)
-                        .frame(width: 30, height: 30).background(Ink.honey, in: Circle())
-                }.buttonStyle(HandPlain()).disabled(pointer.sending)
-                if !expanded { close }
-            }.padding(.horizontal, 12).frame(height: 52)
-        }.frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Ink.card, in: RoundedRectangle(cornerRadius: expanded ? 20 : 26))
-        .overlay(RoundedRectangle(cornerRadius: expanded ? 20 : 26).strokeBorder(Ink.strong))
-        .font(inter(14)).foregroundStyle(Ink.text).tint(Ink.honey).preferredColorScheme(.dark)
     }
 }
 
@@ -4732,10 +4318,6 @@ private struct VoiceStatus: View {
     }
 }
 
-private final class DraggableHostingView<Content: View>: NSHostingView<Content> {
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-}
-
 private final class VoicePillPanel: QuickBarPanel {
     override var canBecomeKey: Bool { false }
     private var draggedCenter: NSPoint?
@@ -4756,7 +4338,7 @@ private final class VoicePillPanel: QuickBarPanel {
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
-        contentView = DraggableHostingView(rootView: VoiceStatus(target: .superwhisper)
+        contentView = FirstClickHostingView(rootView: VoiceStatus(target: .superwhisper)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Ink.card, in: Capsule())
             .overlay(Capsule().strokeBorder(Ink.strong))
@@ -4934,6 +4516,9 @@ final class QuickBar: ObservableObject {
     @Published var tasks: [QuickTask] = []
     @Published var sending = false
     @Published var frontApp = ""
+    @Published var screenshot: Data? = nil
+    @Published var screenshotThumb: NSImage? = nil
+    @Published var capturing = false
 
     weak var textField: NSTextField?
     private var panel: QuickBarPanel?
@@ -5024,7 +4609,6 @@ final class QuickBar: ObservableObject {
     }
 
     func toggle() {
-        if ScreenPointer.shared.active { ScreenPointer.shared.close(); return }
         if panel?.isVisible == true { hide(); return }
         if let app = NSWorkspace.shared.frontmostApplication?.localizedName, !app.isEmpty, app != "Hive" { frontApp = app }
         let p = ensurePanel()
@@ -5044,12 +4628,75 @@ final class QuickBar: ObservableObject {
         panel?.orderOut(nil)
     }
 
+    func clearScreenshot() {
+        screenshot = nil
+        screenshotThumb = nil
+        resize()
+    }
+
+    func captureScreen() {
+        guard !capturing else { return }
+        if !CGPreflightScreenCaptureAccess() {
+            CGRequestScreenCaptureAccess()
+            reply = "Allow Screen Recording for Hive in System Settings, then click Screenshot again."
+            resize()
+            return
+        }
+        capturing = true
+        let screen = NSScreen.screens.first { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) } ?? NSScreen.main
+        panel?.orderOut(nil)
+        Task {
+            defer {
+                capturing = false
+                panel?.makeKeyAndOrderFront(nil)
+                if let f = textField { panel?.makeFirstResponder(f) }
+                resize()
+            }
+            try? await Task.sleep(for: .milliseconds(70))
+            guard let id = screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+                  let content = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true),
+                  let display = content.displays.first(where: { $0.displayID == id }) else {
+                reply = "Couldn’t capture screen."
+                return
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let config = SCStreamConfiguration()
+            let scale = screen?.backingScaleFactor ?? 2
+            config.width = Int(ceil(display.frame.width * scale))
+            config.height = Int(ceil(display.frame.height * scale))
+            config.showsCursor = false
+            guard let cg = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config),
+                  let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:]) else {
+                reply = "Couldn’t capture screen."
+                return
+            }
+            screenshot = png
+            screenshotThumb = NSImage(data: png)
+        }
+    }
+
     func send() {
         let q = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !sending else { return }
-        text = ""; prompt = q; reply = ""; tasks = []; sending = true; resize()
+        guard (!q.isEmpty || screenshot != nil), !sending else { return }
+        let png = screenshot
+        let label = q.isEmpty ? "Screenshot" : q
+        text = ""; screenshot = nil; screenshotThumb = nil; prompt = label; reply = ""; tasks = []; sending = true; resize()
         Task {
-            (reply, tasks) = await IdeStore.shared.ask(q, context: ["app": frontApp])
+            var body = q.isEmpty ? "Look at this screenshot." : q
+            var ctx: [String: Any] = ["app": frontApp]
+            if let png {
+                let uploaded = await IdeStore.shared.api("POST", "/api/files?node=mac&name=screenshot.png", body: ["data": png.base64EncodedString()], timeout: 120) as? [String: Any]
+                guard let path = uploaded?["path"] as? String, !path.isEmpty else {
+                    reply = "Screenshot upload failed. Try again."
+                    screenshot = png; screenshotThumb = NSImage(data: png)
+                    if text.isEmpty { text = q }
+                    sending = false; resize()
+                    return
+                }
+                body += "\n\nAttachment: \(path)"
+                ctx["screenshot"] = path
+            }
+            (reply, tasks) = await IdeStore.shared.ask(body, context: ctx)
             sending = false; resize()
         }
     }
@@ -5078,20 +4725,21 @@ struct QuickBarView: View {
                 Logo(size: 24)
                 QuickTextField(text: $b.text, placeholder: "Ask Hive, or jot a note…", onBind: { b.textField = $0 }, onSubmit: { b.send() }, onEscape: { b.hide() })
                     .frame(height: 24)
-                IconButton(icon: "scope", help: "Point at Screen") { ScreenPointer.shared.pick() }
+                IconButton(icon: "camera", help: "Take Screenshot", on: b.screenshot != nil) { b.captureScreen() }
                 VoiceMic(target: .quickBar)
                 if b.sending {
                     Spinner().padding(.horizontal, 6)
                 } else {
                     let blank = b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    let canSend = !blank || b.screenshot != nil
                     Button { b.saveNote() } label: {
                         Text("Save Note").font(inter(12.5, .semibold)).foregroundStyle(blank ? Ink.faint : Ink.text)
                             .padding(.horizontal, 11).frame(height: 28).background(Ink.hover, in: Capsule()).contentShape(Capsule())
                     }.buttonStyle(HandPlain()).disabled(blank).keyboardShortcut(.return, modifiers: .command).help("Save to Idea Space without asking an agent (⌘↩)")
                     Button { b.send() } label: {
-                        Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(blank ? Ink.faint : Ink.onHoney)
-                            .frame(width: 28, height: 28).background(blank ? Ink.on : Ink.honey, in: Circle())
-                    }.buttonStyle(HandPlain()).disabled(blank).help("Send to Hive (↩)")
+                        Image(systemName: "arrow.up").font(.system(size: 12, weight: .bold)).foregroundStyle(canSend ? Ink.onHoney : Ink.faint)
+                            .frame(width: 28, height: 28).background(canSend ? Ink.honey : Ink.on, in: Circle())
+                    }.buttonStyle(HandPlain()).disabled(!canSend).help("Send to Hive (↩)")
                 }
                 Button { b.hide() } label: {
                     Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(Ink.faint)
@@ -5099,6 +4747,22 @@ struct QuickBarView: View {
                 }.buttonStyle(HandPlain())
             }.padding(.horizontal, 16).padding(.vertical, 16)
 
+            if let thumb = b.screenshotThumb {
+                HStack(spacing: 8) {
+                    Image(nsImage: thumb).resizable().aspectRatio(contentMode: .fill)
+                        .frame(width: 44, height: 28).clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Ink.strong))
+                    Text("Full-screen screenshot attached").font(inter(12, .medium)).foregroundStyle(Ink.muted)
+                    Spacer()
+                    Button { b.clearScreenshot() } label: {
+                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Ink.faint)
+                            .frame(width: 22, height: 22).contentShape(Rectangle())
+                    }.buttonStyle(HandPlain()).help("Remove screenshot")
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .background(Ink.hover, in: RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 16).padding(.bottom, 12)
+            }
             VoiceStatus(target: .quickBar)
             if b.sending || !b.reply.isEmpty || !b.tasks.isEmpty {
                 Hair()
@@ -5394,7 +5058,7 @@ final class AppUpdateIndicator {
         hide()
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        p.arguments = ["-n", HiveInstance.installedApp, "--args", "--replace"]
+        p.arguments = ["-g", "-n", HiveInstance.installedApp, "--args", "--replace", "--background"]
         try? p.run()
     }
 }
@@ -5406,6 +5070,10 @@ enum HiveInstance {
     enum Action: Equatable { case launch, focusExisting, replaceExisting }
 
     static let installedApp = "/Applications/Hive.app"
+
+    static func shouldStartInBackground(arguments: [String]) -> Bool {
+        arguments.contains("--background") || arguments.contains("--replace")
+    }
 
     static func shouldSelfInstall(bundlePath: String, home: String = NSHomeDirectory()) -> Bool {
         let p = URL(fileURLWithPath: bundlePath).standardizedFileURL.path
@@ -5471,7 +5139,7 @@ enum HiveInstance {
         if movedOld { try? fm.removeItem(at: old) }
         let open = Process()
         open.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        open.arguments = ["-n", dest.path, "--args", "--replace"]
+        open.arguments = ["-g", "-n", dest.path, "--args", "--replace", "--background"]
         guard (try? open.run()) != nil else { return false }
         open.waitUntilExit()
         guard open.terminationStatus == 0 else { return false }
@@ -5501,8 +5169,11 @@ enum HiveInstance {
         case .launch:
             return
         case .focusExisting:
-            let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others[0]
-            preferred.activate(options: [])
+            if !shouldStartInBackground(arguments: CommandLine.arguments) {
+                DistributedNotificationCenter.default().post(name: .init("com.agenticaiuw.hive.showWindow"), object: nil)
+                let preferred = others.first(where: { executablePath(for: $0).hasPrefix(installedApp + "/") }) ?? others[0]
+                preferred.activate(options: [])
+            }
             exit(0)
         case .replaceExisting:
             DistributedNotificationCenter.default().post(name: .init("com.agenticaiuw.hive.quitForReplace"), object: nil)
@@ -5523,6 +5194,7 @@ enum HiveInstance {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Process?
     var allowFullQuit = false
+    var suppressInitialWindow = HiveInstance.shouldStartInBackground(arguments: CommandLine.arguments)
     var openMainWindowAction: (() -> Void)?
 
     private func mainWindows(excluding: NSWindow? = nil) -> [NSWindow] {
@@ -5537,6 +5209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showDesktopWindow() {
+        suppressInitialWindow = false
         if NSApp.activationPolicy() != .regular {
             NSApp.setActivationPolicy(.regular)
         }
@@ -5553,6 +5226,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.terminate(nil)
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if suppressInitialWindow {
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bin = ((Bundle.main.executablePath as NSString?)?.deletingLastPathComponent ?? "") + "/hive"
         if FileManager.default.isExecutableFile(atPath: bin) {
@@ -5562,6 +5241,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             p.environment = ProcessInfo.processInfo.environment.merging(["HIVE_APP_PID": "\(ProcessInfo.processInfo.processIdentifier)"]) { _, new in new }
             try? p.run()
             daemon = p
+        }
+        if suppressInitialWindow {
+            hideToMenuBar()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.suppressInitialWindow else { return }
+                self.hideToMenuBar()
+            }
         }
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] note in
             guard let self, let closing = note.object as? NSWindow, !(closing is NSPanel), closing.canBecomeMain else { return }
@@ -5576,6 +5262,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.quitForReplace"), object: nil, queue: .main) { [weak self] _ in
             self?.allowFullQuit = true
+        }
+        DistributedNotificationCenter.default().addObserver(forName: .init("com.agenticaiuw.hive.showWindow"), object: nil, queue: .main) { [weak self] _ in
+            self?.showDesktopWindow()
         }
         Task { @MainActor in MacControlIndicator.shared.start(); AppUpdateIndicator.shared.start(); QuickBar.shared.start(); VoiceEngine.shared.warmup() }
     }
@@ -5603,6 +5292,27 @@ enum HiveEntry {
     }
 }
 
+private struct QuietWindowSuppressor: NSViewRepresentable {
+    let delegate: AppDelegate
+    final class Probe: NSView {
+        weak var delegate: AppDelegate?
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            guard let w = newWindow, let d = delegate, d.suppressInitialWindow else { return }
+            w.alphaValue = 0
+            DispatchQueue.main.async {
+                guard d.suppressInitialWindow else { w.alphaValue = 1; return }
+                w.orderOut(nil)
+                w.close()
+                w.alphaValue = 1
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+    func makeNSView(context: Context) -> Probe { let v = Probe(); v.delegate = delegate; return v }
+    func updateNSView(_ v: Probe, context: Context) { v.delegate = delegate }
+}
+
 struct HiveIDEApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @Environment(\.openWindow) private var openWindow
@@ -5617,7 +5327,13 @@ struct HiveIDEApp: App {
         WindowGroup("Hive", id: "main") {
             ContentView(s: IdeStore.shared)
                 .frame(minWidth: 900, minHeight: 600)
-                .onAppear { delegate.openMainWindowAction = { openWindow(id: "main") } }
+                .background(QuietWindowSuppressor(delegate: delegate))
+                .onAppear {
+                    delegate.openMainWindowAction = { openWindow(id: "main") }
+                    if delegate.suppressInitialWindow {
+                        delegate.hideToMenuBar()
+                    }
+                }
         }
             .defaultSize(width: 1240, height: 800).windowStyle(.hiddenTitleBar)
             .commands {
@@ -5637,7 +5353,7 @@ struct HiveIDEApp: App {
                 }
             }
         MenuBarExtra {
-            Button("Quick Bar & Point (fn)") { QuickBar.shared.toggle() }
+            Button("Quick Bar (fn)") { QuickBar.shared.toggle() }
             Button("Dictate Everywhere (fn+Shift)") { VoiceEngine.shared.toggle(.superwhisper) }
             Button("Open Hive") {
                 delegate.openMainWindowAction = { openWindow(id: "main") }
@@ -5645,6 +5361,9 @@ struct HiveIDEApp: App {
             }
             Divider()
             Button("Quit Hive Completely") { delegate.quitCompletely() }
-        } label: { Image(nsImage: Self.menuIcon) }
+        } label: {
+            Image(nsImage: Self.menuIcon)
+                .onAppear { delegate.openMainWindowAction = { openWindow(id: "main") } }
+        }
     }
 }

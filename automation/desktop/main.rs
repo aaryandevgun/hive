@@ -98,16 +98,19 @@ fn connect_p2p(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hi
         let door = p2p::open(&ticket.endpoint_id)?;
         let canonical = format!("iroh://{}", ticket.endpoint_id);
         if let Some(c) = existing {
-            if ureq::get(&format!("{door}/api/me"))
+            match ureq::get(&format!("{door}/api/me"))
                 .timeout(std::time::Duration::from_secs(5))
                 .set("authorization", &format!("Bearer {}", c.token))
                 .call()
-                .is_ok()
             {
-                if canonical != c.server {
-                    save(&canonical, &c.token, &c.id).ok();
+                Ok(_) => {
+                    if canonical != c.server {
+                        save(&canonical, &c.token, &c.id).ok();
+                    }
+                    return Ok(hive_protocol::Conf { server: door, ..c });
                 }
-                return Ok(hive_protocol::Conf { server: door, ..c });
+                Err(ureq::Error::Status(401 | 403, _)) => {}
+                Err(_) => return Err("Can’t reach Hive Server right now (network blocked or server offline).".into()),
             }
         }
         let code = ticket.code.as_deref().unwrap_or("");
@@ -125,13 +128,14 @@ fn connect_p2p(target: &str, existing: Option<hive_protocol::Conf>) -> Result<hi
             .map(|(u, c)| (u.trim_end_matches('/'), c.strip_prefix("code=").unwrap_or(c)))
             .unwrap_or((raw.trim_end_matches('/'), ""));
         if let Some(c) = existing {
-            if ureq::get(&format!("{base}/api/me"))
+            match ureq::get(&format!("{base}/api/me"))
                 .timeout(std::time::Duration::from_secs(5))
                 .set("authorization", &format!("Bearer {}", c.token))
                 .call()
-                .is_ok()
             {
-                return Ok(hive_protocol::Conf { server: base.into(), ..c });
+                Ok(_) => return Ok(hive_protocol::Conf { server: base.into(), ..c }),
+                Err(ureq::Error::Status(401 | 403, _)) => {}
+                Err(_) => return Err("Can’t reach Hive Server right now (network blocked or server offline).".into()),
             }
         }
         let id = hive_protocol::stable_id(os::KIND);

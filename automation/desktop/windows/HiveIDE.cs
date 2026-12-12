@@ -153,14 +153,7 @@ public sealed class MainWindow : Window {
 
     public MainWindow() {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
-        SourceInitialized += (_, _) => {
-            DarkTitle(this);
-            try {
-                var hwnd = new WindowInteropHelper(this).Handle;
-                HwndSource.FromHwnd(hwnd)?.AddHook(HotKeyHook);
-                RegisterHotKey(hwnd, PointHotKey, 0x4003, 0x20);
-            } catch { }
-        };
+        SourceInitialized += (_, _) => DarkTitle(this);
         Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); } };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
         BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon();
@@ -319,7 +312,6 @@ public sealed class MainWindow : Window {
 
     private void SetupTray() {
         var menu = new System.Windows.Forms.ContextMenuStrip();
-        menu.Items.Add("Point at Screen (Ctrl+Alt+Space)", null, (_, _) => Dispatcher.Invoke(StartPointing));
         menu.Items.Add("Open Hive", null, (_, _) => Dispatcher.Invoke(ShowHive));
         menu.Items.Add("Quit Hive", null, (_, _) => Dispatcher.Invoke(QuitApp));
         System.Drawing.Icon? own = null;   // Hive's own icon, the one the app itself carries
@@ -328,253 +320,7 @@ public sealed class MainWindow : Window {
         _tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowHive);
     }
 
-    private const int PointHotKey = 53;
-    [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hwnd, int id, uint modifiers, uint key);
-    [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hwnd, int id);
-    private ScreenPointerOverlay? _pointer;
-    private IntPtr HotKeyHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled) {
-        if (msg == 0x0312 && wParam == PointHotKey) { handled = true; Dispatcher.InvokeAsync(StartPointing); }
-        return IntPtr.Zero;
-    }
     private void ShowHive() { Show(); if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal; Activate(); }
-    private void StartPointing() {
-        _pointer?.Close();
-        var overlay = new ScreenPointerOverlay(this);
-        overlay.Closed += (_, _) => _pointer = null;
-        _pointer = overlay; overlay.Show(); overlay.Activate();
-    }
-
-    private sealed record ScreenHit(Rect Bounds, string App, string WindowTitle, string Preview, string Context = "", bool Password = false);
-    private sealed class ScreenPointerOverlay : Window {
-        private const int GwlExStyle = -20, WsExTransparent = 0x20;
-        [DllImport("user32.dll")] private static extern int GetWindowLongW(IntPtr hwnd, int index);
-        [DllImport("user32.dll")] private static extern int SetWindowLongW(IntPtr hwnd, int index, int value);
-        [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
-        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int capacity);
-        private readonly Border _outline = new() { BorderBrush = Honey, BorderThickness = new(2), CornerRadius = new(7), SnapsToDevicePixels = true };
-        private readonly TextBlock _preview = Lbl("", Fg, 14, true);
-        private readonly DispatcherTimer _hover = new() { Interval = TimeSpan.FromMilliseconds(65) };
-        private readonly Rect _desktop;
-        private Point? _down;
-        private bool _locked, _probing;
-        private IntPtr _hwnd;
-
-        public ScreenPointerOverlay(MainWindow hive) {
-            WindowStyle = WindowStyle.None; AllowsTransparency = Topmost = true; ShowInTaskbar = false; ResizeMode = ResizeMode.NoResize;
-            Background = new SolidColorBrush(Color.FromArgb(1, 0, 0, 0)); Cursor = Cursors.Cross; FontFamily = Sans;
-            var v = System.Windows.Forms.SystemInformation.VirtualScreen;
-            _desktop = new Rect(v.X, v.Y, v.Width, v.Height);
-            Left = SystemParameters.VirtualScreenLeft; Top = SystemParameters.VirtualScreenTop;
-            Width = SystemParameters.VirtualScreenWidth; Height = SystemParameters.VirtualScreenHeight;
-            var canvas = new Canvas { IsHitTestVisible = false }; Content = canvas;
-            var labels = new StackPanel(); _preview.HorizontalAlignment = HorizontalAlignment.Center;
-            AddChildren(labels, _preview, Lbl("Point at anything · Click to select · Drag for region · Esc to cancel", Muted, 12, m: new(0, 4, 0, 0)));
-            var capsule = new Border { Background = Bg, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(24), Padding = new(20, 10, 20, 10), Width = 470, Child = labels };
-            AddChildren(canvas, _outline, capsule);
-            Loaded += (_, _) => { _hwnd = new WindowInteropHelper(this).Handle; CaptureMouse(); _hover.Start(); };
-            Closed += (_, _) => { _hover.Stop(); if (IsMouseCaptured) ReleaseMouseCapture(); };
-            PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) Close(); };
-            MouseRightButtonDown += (_, _) => Close();
-            MouseLeftButtonDown += (_, _) => { if (!_locked) _down = CursorPoint(); };
-            MouseMove += (_, _) => {
-                var end = CursorPoint();
-                if (_down is Point start && (end - start).Length > 10) { Draw(Region(start, end)); _preview.Text = "Custom region"; }
-            };
-            _hover.Tick += async (_, _) => {
-                if (_probing || _down != null || _locked) return;
-                var p = CursorPoint(); var area = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)p.X, (int)p.Y)).WorkingArea;
-                var pos = PointFromScreen(new(area.Left + area.Width / 2, area.Top));
-                Canvas.SetLeft(capsule, pos.X - capsule.Width / 2); Canvas.SetTop(capsule, pos.Y + 16);
-                _probing = true;
-                var hit = await InspectAsync(p, false);
-                _probing = false;
-                if (!IsVisible || _locked || _down != null) return;
-                Draw(hit?.Bounds ?? Rect.Empty);
-                _preview.Text = hit == null ? "Drag to select a region" : $"{hit.App} · {hit.Preview}";
-            };
-            MouseLeftButtonUp += async (_, _) => {
-                if (_locked || _down is not Point start) return;
-                var end = CursorPoint(); bool region = (end - start).Length > 10;
-                _down = null; _locked = true; _hover.Stop();
-                try {
-                    var hit = await InspectAsync(start, true);
-                    if (!IsVisible) return;
-                    if (region) hit = (hit ?? new(Rect.Empty, "Screen", "", "")) with { Bounds = Region(start, end) };
-                    if (hit == null || !Draw(hit.Bounds)) {
-                        _locked = false; Transparent(false); _hover.Start(); return;
-                    }
-                    ReleaseMouseCapture(); capsule.Visibility = Visibility.Collapsed; Background = Brushes.Transparent;
-                    var bounds = Rect.Intersect(_desktop, hit.Bounds);
-                    Opacity = 0;
-                    await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
-                    await Task.Delay(40);
-                    if (!IsVisible) return;
-                    var png = hit.Password ? null : await Task.Run(() => Capture(bounds));
-                    if (!IsVisible) return;
-                    Opacity = 1;
-                    new ScreenPointerCard(hive, this, hit with { Bounds = bounds }, region, png).Show();
-                } catch (Exception ex) { if (IsVisible) Close(); hive.SetStatus(ex.Message); }
-            };
-        }
-
-        private static Point CursorPoint() { var p = System.Windows.Forms.Cursor.Position; return new(p.X, p.Y); }
-        private static Rect Region(Point a, Point b) => new(Math.Min(a.X, b.X), Math.Min(a.Y, b.Y), Math.Max(1, Math.Abs(b.X - a.X)), Math.Max(1, Math.Abs(b.Y - a.Y)));
-        private void Transparent(bool on) {
-            int style = GetWindowLongW(_hwnd, GwlExStyle);
-            SetWindowLongW(_hwnd, GwlExStyle, on ? style | WsExTransparent : style & ~WsExTransparent);
-        }
-        private bool Draw(Rect bounds) {
-            var r = Rect.Intersect(_desktop, bounds);
-            bool valid = !r.IsEmpty && r.Width > 0 && r.Height > 0;
-            _outline.Visibility = valid ? Visibility.Visible : Visibility.Hidden;
-            if (!valid) return false;
-            var origin = PointFromScreen(r.TopLeft); var size = PointFromScreen(r.BottomRight) - origin;
-            Canvas.SetLeft(_outline, origin.X); Canvas.SetTop(_outline, origin.Y);
-            _outline.Width = size.X; _outline.Height = size.Y; return true;
-        }
-
-        // UIA works in physical pixels and can block on another process. Keep it off the dispatcher.
-        private async Task<ScreenHit?> InspectAsync(Point p, bool details) {
-            Transparent(true);
-            AutomationElement? el;
-            try { el = await Task.Run(() => AutomationElement.FromPoint(p)); }
-            catch { return null; }
-            finally { if (IsVisible && !_locked) Transparent(false); }
-            return IsVisible && el != null ? await Task.Run(() => Inspect(el, details)) : null;
-        }
-        private static ScreenHit? Inspect(AutomationElement el, bool details) {
-            static string clip(string s, int limit) => s.Length <= limit ? s : s[..limit];
-            try {
-                if (el.Current.ProcessId == Environment.ProcessId) return null;
-                var info = el.Current; var bounds = info.BoundingRectangle; var password = info.IsPassword;
-                using var process = Process.GetProcessById(info.ProcessId);
-                var app = process.ProcessName;
-                string preview = password ? "[redacted password field]" : clip(info.Name, 1000);
-                if (!password && (details || preview.Length == 0)) try {
-                    if (el.TryGetCurrentPattern(ValuePattern.Pattern, out var pattern) && pattern is ValuePattern value) {
-                        string text = clip(value.Current.Value, 1000);
-                        if (text.Length > 0 && text != preview) preview = (preview + " " + text).Trim();
-                    }
-                } catch { }
-                if (preview.Length == 0) preview = info.LocalizedControlType;
-                if (!details) return new(bounds, app, "", preview);
-                var context = new StringBuilder(); var title = process.MainWindowTitle;
-                try {
-                    var walker = TreeWalker.RawViewWalker;
-                    void include(AutomationElement? other) {
-                        if (password || other == null || other.Current.ProcessId != info.ProcessId || other.Current.IsPassword || context.Length >= 3500) return;
-                        var name = other.Current.Name.Trim();
-                        if (name.Length > 0) context.AppendLine(clip(name, 500));
-                    }
-                    var parent = walker.GetParent(el); include(parent);
-                    int handle = info.NativeWindowHandle;
-                    for (int i = 0; handle == 0 && i < 8 && parent != null && parent.Current.ProcessId == info.ProcessId; i++) {
-                        handle = parent.Current.NativeWindowHandle;
-                        if (handle == 0) parent = walker.GetParent(parent);
-                    }
-                    if (handle != 0) {
-                        var buf = new StringBuilder(512);
-                        if (GetWindowText(GetAncestor(handle, 2), buf, buf.Capacity) > 0) title = buf.ToString();
-                    }
-                    var prev = el; var next = el;
-                    for (int i = 0; !password && i < 4 && context.Length < 3500; i++) {
-                        if (prev != null) include(prev = walker.GetPreviousSibling(prev));
-                        if (next != null) include(next = walker.GetNextSibling(next));
-                    }
-                } catch { } // The target may disappear between UIA calls.
-                return new(bounds, app, title, preview, clip(context.ToString(), 3500), password);
-            } catch { return null; }
-        }
-
-        private static string Capture(Rect r) {
-            int x = (int)Math.Floor(r.X), y = (int)Math.Floor(r.Y);
-            using var image = new System.Drawing.Bitmap((int)Math.Ceiling(r.Right) - x, (int)Math.Ceiling(r.Bottom) - y, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
-            using (var g = System.Drawing.Graphics.FromImage(image)) g.CopyFromScreen(x, y, 0, 0, image.Size);
-            using var stream = new MemoryStream();
-            image.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
-            return Convert.ToBase64String(stream.GetBuffer(), 0, (int)stream.Length);
-        }
-    }
-
-    private sealed class ScreenPointerCard : Window {
-        public ScreenPointerCard(MainWindow hive, ScreenPointerOverlay overlay, ScreenHit hit, bool region, string? png) {
-            Owner = overlay; WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.NoResize; AllowsTransparency = Topmost = true;
-            ShowInTaskbar = false; Background = Brushes.Transparent; Foreground = Fg; FontFamily = Sans;
-            Width = 420; MaxHeight = 480; SizeToContent = SizeToContent.Height;
-            var rect = hit.Bounds;
-            var area = System.Windows.Forms.Screen.FromPoint(new System.Drawing.Point((int)(rect.Left + rect.Width / 2), (int)(rect.Top + rect.Height / 2))).WorkingArea;
-            void position() {
-                var scale = VisualTreeHelper.GetDpi(this);
-                var w = ActualWidth * scale.DpiScaleX; var h = ActualHeight * scale.DpiScaleY;
-                var y = rect.Bottom + 10 + h <= area.Bottom ? rect.Bottom + 10 : rect.Top - h - 10;
-                Left = Math.Clamp(rect.Left + (rect.Width - w) / 2, area.Left, Math.Max(area.Left, area.Right - w)) / scale.DpiScaleX;
-                Top = Math.Clamp(y, area.Top, Math.Max(area.Top, area.Bottom - h)) / scale.DpiScaleY;
-            }
-            var input = Edit(14); var hint = Lbl("Ask Hive about this…", Faint, 14);
-            var transcript = new StackPanel(); var scroll = Scroller(); scroll.MaxHeight = 336; scroll.Content = transcript;
-            var history = new List<ChatEntry>(); string path = "";
-            Button? send = null; send = Pill("Send", Submit, true);
-            var title = Lbl($"{hit.App} · {(region ? "Custom region" : hit.Preview)}", Honey, 12.5, true);
-            var close = IconButton(IcoClose, "Close", false, () => { overlay.Close(); return Task.CompletedTask; });
-            var controls = Row(0, 8, 0, 0);
-            AddChildren(controls, Pill("Re-point", () => { hive.StartPointing(); return Task.CompletedTask; }), Pill("Open in Hive", () => open(0)));
-            var body = new StackPanel();
-            AddChildren(body, DockPair(close, Dock.Right, title), scroll, DockPair(send, Dock.Right, Hinted(input, hint, true)), controls);
-            Content = new Border { Child = body, Background = Bg, BorderBrush = Strong, BorderThickness = new(1), CornerRadius = new(22), Padding = new(16, 8, 12, 12) };
-            SizeChanged += (_, _) => position();
-            Loaded += (_, _) => { position(); Activate(); input.Focus(); };
-            PreviewKeyDown += (_, e) => { if (e.Key == Key.Escape) overlay.Close(); };
-            Closing += (_, _) => { if (overlay.IsVisible) overlay.Dispatcher.InvokeAsync(overlay.Close); };
-            input.KeyDown += async (_, e) => { if (e.Key == Key.Enter) { e.Handled = true; await Submit(); } };
-
-            async Task open(int id) {
-                overlay.Close(); hive.ShowHive();
-                if (id > 0) await hive.OpenTaskAsync(id);
-                else await hive.OpenHomeAsync(false);
-            }
-            async Task Submit() {
-                string q = input.Text.Trim();
-                if (send?.IsEnabled != true || q.Length == 0) return;
-                send.IsEnabled = false; input.Clear(); hint.Text = "Ask a follow-up…";
-                if (Width < 440) BeginAnimation(WidthProperty, new DoubleAnimation(440, TimeSpan.FromMilliseconds(180)) { EasingFunction = new QuadraticEase() });
-                var wait = Spinner(); wait.HorizontalAlignment = HorizontalAlignment.Left; wait.Margin = new(0, 6, 0, 10);
-                AddChildren(transcript, hive.Message(new("owner", q)), wait); scroll.ScrollToEnd();
-                try {
-                    if (png != null) {
-                        var file = await hive.ApiAsync("POST", "/api/files?node=windows&name=screen-point.png", new { data = png }, 120);
-                        if (!IsVisible) return;
-                        path = Str(file, "path");
-                        if (path.Length == 0) throw new IOException("Screenshot upload failed. Try again.");
-                        png = null;
-                    }
-                    var screen_context = new { app = hit.App, window = hit.WindowTitle, preview = hit.Preview, surrounding = hit.Context,
-                        region, rect = new { x = rect.X, y = rect.Y, width = rect.Width, height = rect.Height }, screenshot = path };
-                    var context = new { pointed = true, app = hit.App, screen_context, provider = hive._provider, effort = hive._effort,
-                        history = history.TakeLast(6).Select(e => new { who = e.Who, text = e.Text[..Math.Min(2000, e.Text.Length)] }) };
-                    var text = path.Length == 0 ? q : $"{q}\n\nAttachment: {path}";
-                    var result = await hive.ApiAsync("POST", "/api/requests?wait=1", new { text, node = "windows", context }, 450);
-                    if (!IsVisible) return;
-                    if (result == null) throw new IOException(hive._lastFailure);
-                    string reply = Str(result, "reply").Trim();
-                    if (reply.Length == 0) reply = "Sent to Hive.";
-                    history.Add(new("owner", q)); history.Add(new("hive", reply));
-                    transcript.Children.Add(hive.Prose(reply, 10));
-                    if (result["tasks"] is JsonArray tasks) foreach (var t in tasks) {
-                        int id = (int)Num(t, "id"); if (id <= 0) continue;
-                        var chip = Plain(Lbl($"#{id}  {Str(t, "title")}", Honey, 13, true), () => open(id), () => true, radius: 14);
-                        chip.Margin = new(0, 0, 0, 8); transcript.Children.Add(chip);
-                    }
-                    _ = hive.RefreshStateAsync();
-                } catch (Exception ex) {
-                    transcript.Children.Add(new TextBlock { Text = ex.Message, Foreground = Alert, TextWrapping = TextWrapping.Wrap });
-                    if (input.Text.Length == 0) input.Text = q;
-                } finally {
-                    transcript.Children.Remove(wait); scroll.ScrollToEnd(); send.IsEnabled = true;
-                    if (IsActive) input.Focus();
-                }
-            }
-        }
-    }
 
     private void StartDaemon() {
         var exe = new[] { Path.Combine(AppContext.BaseDirectory, "hive.exe"), Path.Combine(AppContext.BaseDirectory, "hive-windows.exe") }.FirstOrDefault(File.Exists);
@@ -583,8 +329,6 @@ public sealed class MainWindow : Window {
 
     private void QuitApp() {
         _quitting = true; _timer.Stop();
-        try { UnregisterHotKey(new WindowInteropHelper(this).Handle, PointHotKey); } catch { }
-        _pointer?.Close();
         try { if (_daemon is { HasExited: false }) _daemon.Kill(true); } catch { }
         if (_tray != null) { _tray.Visible = false; _tray.Dispose(); }
         Application.Current.Shutdown();
@@ -878,15 +622,15 @@ public sealed class MainWindow : Window {
 
     private async Task ReinstallServerAsync() {
         if (_reinstalling) return;
-        _reinstalling = true; SetStatus("Testing & rebuilding Hive Server…"); RenderPage();
+        _reinstalling = true; SetStatus("Updating Hive Server…"); RenderPage();
         try {
             var res = await ApiAsync("POST", "/api/reinstall", new { pull = true }, 600);
             if (res != null) {
                 var msg = Str(res, "message"); if (msg.Length == 0) msg = Str(res, "text");
-                SetStatus(msg.Length > 0 ? msg.Split('\n')[0] : "Reinstalled Hive Server. Restarting…");   // the change list shows under the button
+                SetStatus(msg.Length > 0 ? msg.Split('\n')[0] : "Updated Hive Server. Restarting…");   // the change list shows under the button
                 var (from, to) = (Str(res, "previous"), Str(res, "commit"));
                 ShowBuild(from.Length > 0 && from != to ? $"What changed · {from} → {to}" : $"Latest in this build · {to}", res);
-            } else if (_statusNote == "Testing & rebuilding Hive Server…") SetStatus("Reinstall failed or server unreachable.");
+            } else if (_statusNote == "Updating Hive Server…") SetStatus("Server update failed or server unreachable.");
         } finally { _reinstalling = false; RenderPage(); }
     }
 
@@ -1689,10 +1433,10 @@ public sealed class MainWindow : Window {
             _pageStack.Children.Add(CardBox(pairCard));
             _pageStack.Children.Add(new TextBlock { Text = "Tip: an old laptop left plugged in with Hive running keeps your agents working 24/7.", Foreground = Faint, FontSize = 12.5, TextWrapping = TextWrapping.Wrap, Margin = new(10, 8, 10, 0) });
             _pageStack.Children.Add(Section("Hive Server"));
-            var reinstallBtn = Pill(_reinstalling ? "Reinstalling…" : "Reinstall", ReinstallServerAsync);
+            var reinstallBtn = Pill(_reinstalling ? "Updating…" : "Update Server", ReinstallServerAsync);
             reinstallBtn.IsEnabled = !_reinstalling;
             var srvText = new StackPanel { Margin = new(0, 10, 12, 10) };
-            AddChildren(srvText, Lbl("Rebuild & restart server", Fg, 14, true), Lbl("Pull latest main (when clean), run workspace tests, rebuild, and restart.", Faint, 12, m: new(0, 2, 0, 0)));
+            AddChildren(srvText, Lbl("Update Hive Server", Fg, 14, true), Lbl("Updates and restarts Hive Server (not this desktop app).", Faint, 12, m: new(0, 2, 0, 0)));
             var srv = new StackPanel(); srv.Children.Add(new DockPanel { Margin = new(14, 2, 14, 2), Children = { Docked(reinstallBtn, Dock.Right), srvText } });
             if (_buildChanges.Count > 0) {
                 var notes = new StackPanel { Margin = new(14, 10, 14, 12) }; notes.Children.Add(Lbl(_buildNote, Faint, 11.5, true, new(0, 0, 0, 4)));
