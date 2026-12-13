@@ -68,7 +68,7 @@ sealed class LocalThread {
     public List<ChatEntry> Log { get; } = [];
 }
 
-public sealed class MainWindow : Window {
+public sealed partial class MainWindow : Window {
     [DllImport("dwmapi.dll")] private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
     // Hive's look, shared by every surface: warm ink, cream text, honey for the one main action, Inter throughout. Dark only.
@@ -154,6 +154,9 @@ public sealed class MainWindow : Window {
     public MainWindow() {
         Title = "Hive"; Width = 1240; Height = 800; MinWidth = 900; MinHeight = 600; Background = Bg; Foreground = Fg; FontFamily = Sans; FontSize = 13.5; UseLayoutRounding = true;
         SourceInitialized += (_, _) => DarkTitle(this);
+        #if HIVE_SMOKE
+        BuildUi(); SetupShortcuts(); // No daemon, tray, polling, or swallowed exceptions in tests.
+        #else
         Closing += (_, a) => { if (!_quitting) { a.Cancel = true; Hide(); } };
         Application.Current.DispatcherUnhandledException += (_, a) => { a.Handled = true; SetStatus(a.Exception.Message); };
         BuildUi(); SetupShortcuts(); SetupTray(); StartDaemon();
@@ -161,6 +164,7 @@ public sealed class MainWindow : Window {
         _timer.Tick += async (_, _) => { await RefreshStateAsync(); await RefreshChatAsync(); };
         _timer.Start();
         Loaded += async (_, _) => { (OnBoard ? _ideaIn : _composer).Focus(); await RefreshAllAsync(); };
+        #endif
     }
 
     private static string HomeDir => Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
@@ -335,6 +339,9 @@ public sealed class MainWindow : Window {
     }
 
     private static (string BaseUrl, string Token)? LoadNodeConf() {
+        #if HIVE_SMOKE
+        return null;
+        #else
         try {
             var path = Path.Combine(HomeDir, ".config", "hive", "node.json");
             if (!File.Exists(path)) return null;
@@ -343,6 +350,7 @@ public sealed class MainWindow : Window {
             var tok = doc.RootElement.GetProperty("token").GetString() ?? "";
             return string.IsNullOrEmpty(srv) || string.IsNullOrEmpty(tok) ? null : (srv.StartsWith("http://127.0.0.1:8790", StringComparison.OrdinalIgnoreCase) ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok);
         } catch { return null; }
+        #endif
     }
 
     // Every call re-reads node.json, so a server started or paired meanwhile is used at once; why a call failed feeds the offline banner.
