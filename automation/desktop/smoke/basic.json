@@ -13,5 +13,5 @@
   {"id":"accounts","expect":"Provider status loads; available model/effort choices match the selected provider; no credentials appear in evidence."},
   {"id":"workspace","expect":"Attach a throwaway folder, inspect files and changes, open/close the terminal pane, then detach without changing another repository."},
   {"id":"offline","expect":"With the test server stopped, the UI remains responsive and exposes a connection/error state; restarting the server recovers."},
-  {"id":"quick-access","expect":"The platform quick-access shortcut opens its floating UI; dismissing it returns control. Missing OS permissions are explained."}
+  {"id":"quick-access","expect":"On macOS, fn opens the floating bar and Escape dismisses it. On Windows, check the advertised Ctrl+Alt+Space shortcut and report the known missing implementation as a baseline failure if still absent."}
 ]

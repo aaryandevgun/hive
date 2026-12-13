@@ -45,3 +45,8 @@ cargo test --workspace
 node --test .github/privacy.test.mjs
 node --test automation/browser/browser.test.cjs
 ```
+
+For desktop PRs, run `node automation/desktop/smoke/run.mjs` on macOS and Windows,
+then use the [basic agent walkthrough](automation/desktop/smoke/README.md) to
+verify the live app and attach evidence to the PR. CI checks native page rendering;
+the walkthrough also checks startup, persistence, connectivity and core interactions.

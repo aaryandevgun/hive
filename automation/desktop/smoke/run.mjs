@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { spawn } from 'node:child_process';
-import { mkdirSync, readFileSync, writeFileSync, createWriteStream, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync, readdirSync, rmSync } from 'node:fs';
+import { execute } from './process.mjs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import os from 'node:os';
@@ -17,22 +17,12 @@ for (const name of readdirSync(output)) {
 const results = { platform, arch: os.arch(), started: new Date().toISOString(), scope: 'isolated native rendering, not live integration', checks: [] };
 
 async function run(id, command, args, timeout = 180_000, env = {}) {
-  const log = createWriteStream(path.join(output, `${id}.log`));
   console.log(`Running ${id}`);
-  const start = Date.now();
-  const result = await new Promise(resolve => {
-    const child = spawn(command, args, { cwd: root, env: { ...process.env, ...env }, windowsHide: false });
-    let error = '', timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeout);
-    child.stdout?.on('data', data => log.write(data));
-    child.stderr?.on('data', data => log.write(data));
-    child.on('error', e => { error = e.message; });
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      log.end(error);
-      resolve({ id, status: code === 0 && !timedOut && !error ? 'PASS' : id === 'native-ui' && code === 2 ? 'BLOCKED' : 'FAIL', code, signal, timedOut, error, durationMs: Date.now() - start, log: `${id}.log` });
-    });
-  });
+  const result = await execute(command, args, { cwd: root, env, timeout, logPath: path.join(output, `${id}.log`) });
+  result.id = id;
+  result.log = `${id}.log`;
+  result.status = result.code === 0 && !result.timedOut && !result.error ? 'PASS'
+    : id === 'native-ui' && result.code === 2 && !result.timedOut && !result.error ? 'BLOCKED' : 'FAIL';
   results.checks.push(result);
   console.log(`${result.status} ${id}`);
   if (result.status !== 'PASS') throw new Error(`${id} failed; see ${path.join(output, result.log)}`);
@@ -59,7 +49,7 @@ try {
     throw new Error(`Unsupported platform: ${platform}. Run on macOS and Windows; this is not a browser app.`);
   }
   const screenshots = readdirSync(output).filter(name => name.endsWith('.png'));
-  if (screenshots.length !== 28) throw new Error(`Expected 28 fresh page screenshots, got ${screenshots.length}`);
+  if (screenshots.length !== 32) throw new Error(`Expected 32 fresh page screenshots, got ${screenshots.length}`);
   results.screenshots = screenshots;
   results.status = 'PASS';
 } catch (error) {

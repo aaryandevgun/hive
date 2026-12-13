@@ -29,14 +29,15 @@ public sealed partial class MainWindow {
         foreach (var populated in new[] { false, true }) {
             if (populated) {
                 _notes.Add(new NoteItem(1, "", "open", "Smoke test idea", 0, 0, 1));
-                _tasks.Add(new TaskItem(1, "Smoke test task", "done", "", "", 1));
+                _tasks.Add(new TaskItem(1, "Smoke test task", "working", "", "", 1));
                 _rules.Add(new RuleItem(1, "Smoke test rule", "", ""));
                 _facts.Add(new Fact("Facts", "smoke", "Fixture value"));
                 _apps.Add(new AppItem("smoke", "Smoke app", "Fixture only"));
                 _nodes.Add(new NodeItem("Test PC", "windows", 1));
             }
-            foreach (var page in new[] { "chat", "agents", "rules", "knowledge", "apps", "devices", "accounts" }) {
-                _page = page;
+            foreach (var page in new[] { "ideas", "chat", "agents", "rules", "knowledge", "apps", "devices", "accounts" }) {
+                _page = page == "ideas" ? "chat" : page;
+                _dashboard = page != "chat";
                 foreach (var size in new[] { (900, 600), (1240, 800) }) {
                     Width = size.Item1; Height = size.Item2;
                     Render(); UpdateLayout();
@@ -60,6 +61,6 @@ public sealed partial class MainWindow {
         _composer.Text = "Smoke draft\nSecond line";
         if (!_send.IsEnabled || !_composer.Text.Contains('\n')) throw new Exception("Draft must enable Send and preserve newlines");
         _composer.Clear();
-        Console.WriteLine("PASS: native window, 28 page/state/size renders and composer; live integrations untested");
+        Console.WriteLine("PASS: native window, 32 page/state/size renders and composer; live integrations untested");
     }
 }

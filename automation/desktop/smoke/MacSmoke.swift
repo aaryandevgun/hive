@@ -17,20 +17,21 @@ struct DesktopSmoke {
                               styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        let pages: [(String, Page)] = [("ideas", .chat), ("agents", .agents), ("rules", .rules),
+        let pages: [(String, Page)] = [("ideas", .chat), ("chat", .chat), ("agents", .agents), ("rules", .rules),
             ("data", .knowledge), ("apps", .apps), ("devices", .devices), ("accounts", .accounts)]
         for populated in [false, true] {
             if populated {
                 s.notes = [ObjectItem(["id": 1, "kind": "note", "title": "Smoke test idea", "data": ["text": "A disposable idea"]])]
-                s.tasks = [TaskItem(id: 1, title: "Smoke test task", status: "done", project: "", need: "", updated: 1)]
+                s.tasks = [TaskItem(id: 1, title: "Smoke test task", status: "working", project: "", need: "", updated: 1)]
                 s.rules = [RuleItem(id: 1, text: "Smoke test rule", scope: "", code: "")]
-                s.facts = [Fact(id: 1, section: "profile", key: "smoke", value: "Fixture value")]
+                s.facts = [Fact(id: 1, section: "Facts", key: "smoke", value: "Fixture value")]
                 s.apps = [AppItem(["slug": "smoke", "title": "Smoke app", "description": "Fixture only"])]
                 s.nodes = [NodeItem(id: "smoke", name: "Test Mac", kind: "mac", seen: 1)]
             }
             s.market = []; s.pairTicket = "SMOKE-NOT-A-REAL-TICKET"
             for (name, page) in pages {
                 s.page = page
+                s.dashboard = name != "chat"
                 for (width, height) in [(900, 600), (1240, 800)] {
                     let host = NSHostingView(rootView: ContentView(s: s).frame(width: CGFloat(width), height: CGFloat(height)))
                     window.setContentSize(NSSize(width: width, height: height))
@@ -53,6 +54,6 @@ struct DesktopSmoke {
                 }
             }
         }
-        print("PASS: native window and 28 page/state/size renders; live integrations untested")
+        print("PASS: native window and 32 page/state/size renders; live integrations untested")
     }
 }
