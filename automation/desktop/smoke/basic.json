@@ -1,0 +1,17 @@
+[
+  {"id":"startup","expect":"The built app opens a visible, responsive window and stays open; close/reopen works without duplicate windows."},
+  {"id":"navigation","expect":"Ideas, Agents, Rules, Data, Apps, Devices and Accounts open and return home without blank pages or crashes."},
+  {"id":"layout","expect":"At the minimum window size and a larger size, text is readable and primary controls remain reachable."},
+  {"id":"ideas","expect":"Save a uniquely named test idea, navigate away and back, confirm it persists, then remove the test idea."},
+  {"id":"composer","expect":"Open a chat, type a draft, insert a newline with Shift+Enter, and verify the draft is not sent prematurely."},
+  {"id":"chat","expect":"With a test provider account, send a harmless hello; the reply and attribution appear, loading finishes, and history survives navigation."},
+  {"id":"agents","expect":"Agent sessions, statuses and task details load; opening a session shows the matching conversation."},
+  {"id":"rules","expect":"Create a uniquely named test rule, verify it survives navigation, then delete only that rule."},
+  {"id":"data","expect":"Data shows known test records or a meaningful empty state; available filters work."},
+  {"id":"apps","expect":"Installed apps and available marketplace content load, or a meaningful empty/error state appears; no endless loading."},
+  {"id":"devices","expect":"Device and server status loads and matches the test setup; pairing controls are visible without pairing a personal device."},
+  {"id":"accounts","expect":"Provider status loads; available model/effort choices match the selected provider; no credentials appear in evidence."},
+  {"id":"workspace","expect":"Attach a throwaway folder, inspect files and changes, open/close the terminal pane, then detach without changing another repository."},
+  {"id":"offline","expect":"With the test server stopped, the UI remains responsive and exposes a connection/error state; restarting the server recovers."},
+  {"id":"quick-access","expect":"The platform quick-access shortcut opens its floating UI; dismissing it returns control. Missing OS permissions are explained."}
+]
