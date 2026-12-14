@@ -19,4 +19,12 @@
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
   </ItemGroup>
+  <PropertyGroup Condition="'$(DesktopSmoke)' == 'true'">
+    <DefineConstants>$(DefineConstants);HIVE_SMOKE</DefineConstants>
+    <StartupObject>HiveIDE.SmokeProgram</StartupObject>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(DesktopSmoke)' == 'true'">
+    <Compile Include="..\smoke\WindowsSmoke.cs" />
+  </ItemGroup>
 </Project>

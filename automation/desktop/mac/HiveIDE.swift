@@ -164,7 +164,11 @@ enum Page { case chat, agents, rules, knowledge, apps, devices, accounts }
 
 @MainActor
 final class IdeStore: ObservableObject {
+    #if HIVE_SMOKE
+    static let shared = IdeStore(defaults: UserDefaults(suiteName: "hive-smoke-\(UUID().uuidString)")!, startPolling: false)
+    #else
     static let shared = IdeStore()
+    #endif
     nonisolated static let pending: Set<String> = ["open", "queued", "idle"]
     nonisolated static let active: Set<String> = ["working", "open", "queued", "idle"]
     nonisolated static let hidden: Set<String> = ["orchestrator input", "session configuration", "tool result", "monitor"]
@@ -389,9 +393,13 @@ final class IdeStore: ObservableObject {
 
     // Where this Mac reaches Hive (the local server, or this node's P2P door) and the token that opens it.
     var node: (base: String, token: String)? {
+        #if HIVE_SMOKE
+        return nil // The rendering harness must never reach the owner's server.
+        #else
         let j = Self.config("node")
         guard let srv = j["server"] as? String, let tok = j["token"] as? String else { return nil }
         return (srv.hasPrefix("http://127.0.0.1:8790") ? "http://127.0.0.1:8790" : "http://127.0.0.1:8791", tok)
+        #endif
     }
 
     private func request(_ method: String, _ path: String, timeout: TimeInterval) -> URLRequest? {
@@ -877,6 +885,9 @@ final class IdeStore: ObservableObject {
     // The coding tools on this Mac and whether Hive's MCP and hooks reach them; `connect` first wires one in ("all": every tool).
     // The result lands in `connectResult` beside the Connect buttons, not the top bar (a Reinstall may be holding that).
     func scanHarnesses(connect id: String? = nil) {
+        #if HIVE_SMOKE
+        return
+        #else
         if id != nil {
             guard !connectingHarnesses else { return }
             connectingHarnesses = true; connectResult = ""; connectFailed = false
@@ -902,6 +913,7 @@ final class IdeStore: ObservableObject {
                 me.refreshProviders()
             }
         }
+        #endif
     }
 
     // Local threads use negative IDs. Server polls never replace their history or resume token.

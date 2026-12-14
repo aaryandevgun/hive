@@ -1,0 +1,39 @@
+name: desktop-smoke
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    name: desktop-smoke (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@v6
+        if: runner.os == 'Windows'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Smoke runner failure handling
+        run: node --test automation/desktop/smoke/process.test.mjs
+      - name: Native page and composer smoke checks
+        run: node automation/desktop/smoke/run.mjs
+      - name: Save logs and page screenshots, including failures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-smoke-${{ runner.os }}
+          path: |
+            target/desktop-smoke/*/*.json
+            target/desktop-smoke/*/*.log
+            target/desktop-smoke/*/*.png
+          if-no-files-found: warn
+          retention-days: 14
